@@ -18,14 +18,14 @@ if (typeof CustomEvent === 'undefined') {
 /**
  * WHEPClient - Consume media streams from WHEP-compatible endpoints
  *
- * WHEP (WebRTC-HTTP Egress Protocol) is an IETF standard for consuming
+ * WHEP (WebRTC-HTTP Egress Protocol) is an IETF Internet-Draft for consuming
  * media from WebRTC-based platforms using simple HTTP signaling.
  *
  * Compatible endpoints include:
  * - Cloudflare Stream
  * - Meshcast.io
  * - Dolby.io
- * - Any WHEP-compliant media server
+ * - Other WHEP-compatible media servers
  *
  * @example
  * const client = new WHEPClient('https://example.com/whep/stream123');
@@ -113,11 +113,7 @@ class WHEPClient extends EventTarget {
 
         try {
             // Create peer connection
-            this.pc = new RTCPeerConnection({
-                iceServers: this.options.iceServers,
-                bundlePolicy: 'max-bundle',
-                rtcpMuxPolicy: 'require'
-            });
+            this.pc = this._createPeerConnection();
 
             // Initialize stream upfront so callers always get a valid MediaStream
             // even if tracks arrive after view() returns (common with slow WHEP endpoints)
@@ -152,11 +148,11 @@ class WHEPClient extends EventTarget {
             // Send offer to WHEP endpoint
             const response = await this._sendOffer(sdp);
 
-            // Set remote description
-            await this.pc.setRemoteDescription({
-                type: 'answer',
-                sdp: response.sdp
-            });
+            if (response.counterOffer) {
+                await this._answerCounterOffer(response);
+            } else {
+                await this.pc.setRemoteDescription({ type: 'answer', sdp: response.sdp });
+            }
 
             this._log('Remote description set');
 
@@ -178,13 +174,65 @@ class WHEPClient extends EventTarget {
         }
     }
 
+    _createPeerConnection() {
+        return new RTCPeerConnection({
+            iceServers: this.options.iceServers,
+            bundlePolicy: 'max-bundle',
+            rtcpMuxPolicy: 'require'
+        });
+    }
+
+    // draft-ietf-wish-whep-05 §4.3.2: answer the server's initial offer on
+    // its session URL. Use a fresh peer so rejected-offer ICE is never sent.
+    async _answerCounterOffer({ sdp, resourceUrl, expiresAt }) {
+        const rejectedPeer = this.pc;
+        const pc = this._createPeerConnection();
+        this.pc = pc;
+        rejectedPeer.close();
+        this._pendingCandidates = [];
+        this._setupPeerConnectionHandlers(false);
+
+        await pc.setRemoteDescription({ type: 'offer', sdp });
+        for (const transceiver of pc.getTransceivers()) {
+            if (this.options[transceiver.receiver.track.kind]) {
+                transceiver.direction = 'recvonly';
+            } else {
+                transceiver.stop();
+            }
+        }
+        await pc.setLocalDescription(await pc.createAnswer());
+        if (!pc.getTransceivers().some(transceiver => transceiver.currentDirection === 'recvonly')) {
+            throw new Error('WHEP counter-offer has no compatible requested media');
+        }
+        await this._waitForIceGathering(pc);
+        if (this.pc !== pc || pc.signalingState === 'closed') {
+            throw new Error('WHEP connection stopped before answering counter-offer');
+        }
+        if (Date.now() >= expiresAt) {
+            throw new Error('WHEP counter-offer expired');
+        }
+
+        this.resourceUrl = resourceUrl;
+        const response = await fetch(resourceUrl, {
+            method: 'PATCH',
+            headers: { ...this._getAuthHeaders(), 'Content-Type': 'application/sdp' },
+            body: pc.localDescription.sdp
+        });
+        if (response.status !== 204) {
+            throw new Error(`WHEP counter-offer answer failed: ${response.status}`);
+        }
+        this.etag = response.headers.get('ETag');
+    }
+
     /**
      * Set up peer connection event handlers
      * @private
      */
-    _setupPeerConnectionHandlers() {
+    _setupPeerConnectionHandlers(trickleIce = this.options.trickleIce) {
+        const pc = this.pc;
         // Handle incoming tracks
-        this.pc.ontrack = (event) => {
+        pc.ontrack = (event) => {
+            if (this.pc !== pc || !this.options[event.track.kind]) return;
             this._log('Received track:', event.track.kind, event.track.id);
 
             this._stream.addTrack(event.track);
@@ -196,10 +244,10 @@ class WHEPClient extends EventTarget {
             });
         };
 
-        this.pc.onicecandidate = (event) => {
+        pc.onicecandidate = (event) => {
             // Always buffer candidates when trickle ICE is enabled
             // They will be sent once resourceUrl is available
-            if (event.candidate && this.options.trickleIce) {
+            if (this.pc === pc && event.candidate && trickleIce) {
                 this._queueCandidate(event.candidate);
             }
         };
@@ -363,27 +411,23 @@ class WHEPClient extends EventTarget {
      * Wait for ICE gathering to complete
      * @private
      */
-    _waitForIceGathering() {
+    _waitForIceGathering(pc = this.pc) {
         return new Promise((resolve) => {
-            if (this.pc.iceGatheringState === 'complete') {
+            if (pc.iceGatheringState === 'complete') {
                 resolve();
                 return;
             }
 
-            const checkState = () => {
-                if (this.pc.iceGatheringState === 'complete') {
-                    this.pc.removeEventListener('icegatheringstatechange', checkState);
-                    resolve();
-                }
-            };
-
-            this.pc.addEventListener('icegatheringstatechange', checkState);
-
-            // Timeout after 5 seconds
-            setTimeout(() => {
-                this.pc.removeEventListener('icegatheringstatechange', checkState);
+            const done = () => {
+                clearTimeout(timer);
+                pc.removeEventListener('icegatheringstatechange', checkState);
                 resolve();
-            }, 5000);
+            };
+            const checkState = () => {
+                if (pc.iceGatheringState === 'complete') done();
+            };
+            const timer = setTimeout(done, 5000);
+            pc.addEventListener('icegatheringstatechange', checkState);
         });
     }
 
@@ -414,6 +458,28 @@ class WHEPClient extends EventTarget {
             },
             body: sdp
         });
+
+        const contentType = response.headers.get('Content-Type') || '';
+        if (response.status === 406 && /^application\/sdp(?:\s*;|$)/i.test(contentType.trim())) {
+            const location = response.headers.get('Location');
+            if (!location) throw new Error('WHEP counter-offer missing Location');
+
+            const validity = contentType.match(/;\s*valid-until\s*=\s*"([^"]+)"/i);
+            const receivedAt = Date.now();
+            const serverDate = Date.parse(response.headers.get('Date'));
+            const reference = Number.isFinite(serverDate) ? serverDate : receivedAt;
+            const lifetimeMs = validity ? Date.parse(validity[1]) - reference : 30000;
+            if (!Number.isFinite(lifetimeMs) || lifetimeMs <= 0) {
+                throw new Error('WHEP counter-offer expired or has an invalid expiry');
+            }
+
+            return {
+                counterOffer: true,
+                resourceUrl: new URL(location, response.url || this.endpoint).href,
+                sdp: await response.text(),
+                expiresAt: receivedAt + lifetimeMs
+            };
+        }
 
         if (!response.ok) {
             const errorText = await response.text().catch(() => '');
