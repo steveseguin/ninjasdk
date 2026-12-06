@@ -201,6 +201,9 @@ class WHEPClient extends EventTarget {
             }
         }
         await pc.setLocalDescription(await pc.createAnswer());
+        if (!pc.getTransceivers().some(transceiver => transceiver.currentDirection === 'recvonly')) {
+            throw new Error('WHEP counter-offer has no compatible requested media');
+        }
         await this._waitForIceGathering(pc);
         if (this.pc !== pc || pc.signalingState === 'closed') {
             throw new Error('WHEP connection stopped before answering counter-offer');

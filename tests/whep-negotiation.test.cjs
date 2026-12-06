@@ -23,13 +23,20 @@ class Peer extends EventTarget {
     createAnswer() { return { type: 'answer', sdp: 'viewer-answer' }; }
     async setLocalDescription(description) {
         this.localDescription = description;
+        if (description.type === 'answer') {
+            for (const transceiver of this.transceivers) {
+                transceiver.currentDirection = transceiver.direction === 'stopped' ? null : transceiver.direction;
+            }
+        }
         this.onicecandidate?.({ candidate: { candidate: 'candidate:fixture' } });
     }
     async setRemoteDescription(description) {
         assert.notEqual(description.sdp, 'invalid-sdp', 'SDP parse error');
         this.remoteDescription = description;
         if (description.type === 'offer') {
-            this.addTransceiver('video', { direction: 'sendrecv' });
+            if (description.sdp !== 'audio-only-offer') {
+                this.addTransceiver('video', { direction: 'sendrecv' });
+            }
             this.addTransceiver('audio', { direction: 'sendrecv' });
         }
     }
@@ -98,7 +105,8 @@ for (const [name, headers, body, error] of [
     ['expired offer', {
         ...offerHeaders, 'Content-Type': 'application/sdp; valid-until="Wed, 09 Oct 2024 10:00:00 GMT"'
     }, 'server-offer', /expired/],
-    ['invalid SDP', offerHeaders, 'invalid-sdp', /SDP parse error/]
+    ['invalid SDP', offerHeaders, 'invalid-sdp', /SDP parse error/],
+    ['no requested media', offerHeaders, 'audio-only-offer', /no compatible requested media/]
 ]) {
     test(name + ' sends no answer PATCH', async t => {
         const { viewer, requests } = await fixture(t, 406, headers, body);
