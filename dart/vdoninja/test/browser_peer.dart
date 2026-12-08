@@ -2,7 +2,7 @@
 // Test-only peer for tests/interop/native-av-live.cjs.
 import 'dart:async';
 import 'dart:js_interop';
-import 'package:flutter/material.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:vdoninja/vdoninja.dart';
 
@@ -14,7 +14,10 @@ Future<void> main() async {
   final params = Uri.base.queryParameters;
   final renderer = RTCVideoRenderer();
   await renderer.initialize();
-  runApp(MaterialApp(home: RTCVideoView(renderer)));
+  runApp(WidgetsApp(
+    color: const Color(0xFF000000),
+    builder: (context, child) => RTCVideoView(renderer),
+  ));
   final sdk = VdoNinja(VdoNinjaOptions(
     host: params['VDO_HOST']!,
     password: params['VDO_PASSWORD'],
