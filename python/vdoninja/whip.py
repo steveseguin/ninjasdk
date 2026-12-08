@@ -46,13 +46,15 @@ def _post_sdp(endpoint: str, sdp: str, token: Optional[str], headers: Dict[str, 
         req.add_header(k, v)
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
+            status = resp.status
             body = resp.read().decode("utf-8")
             location = resp.headers.get("Location")
             link = resp.headers.get("Link", "")
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"endpoint returned {exc.code}: {exc.read()[:200]!r}") from exc
+        with exc:
+            raise RuntimeError(f"endpoint returned {exc.code}: {exc.read()[:200]!r}") from exc
     resource = urllib.parse.urljoin(endpoint, location) if location else None
-    return body, resource, parse_ice_servers_from_link(link)
+    return body, resource, parse_ice_servers_from_link(link), status
 
 
 def _delete(resource: str, token: Optional[str], headers: Dict[str, str]) -> None:
@@ -68,6 +70,36 @@ def _delete(resource: str, token: Optional[str], headers: Dict[str, str]) -> Non
         pass
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _rollback_whep(endpoint: str, resource: str, token: Optional[str], headers: Dict[str, str]) -> None:
+    def origin(url):
+        parts = urllib.parse.urlsplit(url)
+        default = {"http": 80, "https": 443}.get(parts.scheme)
+        if default is None or not parts.hostname or parts.username is not None or parts.password is not None:
+            return None
+        return parts.scheme, parts.hostname, parts.port if parts.port is not None else default
+
+    endpoint_origin = origin(endpoint)
+    if endpoint_origin is None or endpoint_origin != origin(resource):
+        return
+    req = urllib.request.Request(resource, method="DELETE")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    for k, v in headers.items():
+        req.add_header(k, v)
+    opener = urllib.request.build_opener(_NoRedirect())
+    try:
+        with opener.open(req, timeout=3):
+            pass
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise
+
+
 class _Base:
     def __init__(self, endpoint: str, token: Optional[str], headers: Optional[Dict[str, str]], ice_servers: Optional[List[RTCIceServer]]):
         if not endpoint:
@@ -79,11 +111,14 @@ class _Base:
         self.pc: Optional[RTCPeerConnection] = None
         self.resource: Optional[str] = None
 
-    async def _negotiate(self, pc: RTCPeerConnection) -> None:
+    async def _offer(self, pc: RTCPeerConnection):
         offer = await pc.createOffer()
         await pc.setLocalDescription(offer)  # aiortc gathers all candidates here
         loop = asyncio.get_running_loop()
-        answer, resource, _ = await loop.run_in_executor(None, _post_sdp, self.endpoint, pc.localDescription.sdp, self.token, self.headers)
+        return await loop.run_in_executor(None, _post_sdp, self.endpoint, pc.localDescription.sdp, self.token, self.headers)
+
+    async def _negotiate(self, pc: RTCPeerConnection) -> None:
+        answer, resource, _, _status = await self._offer(pc)
         self.resource = resource
         await pc.setRemoteDescription(RTCSessionDescription(sdp=answer, type="answer"))
 
@@ -128,11 +163,32 @@ class WHEPClient(_Base):
 
     async def view(self) -> None:
         pc = RTCPeerConnection(RTCConfiguration(iceServers=self.ice_servers))
+        resource = None
+        status = None
+        try:
+            if self._on_track:
+                pc.on("track", self._on_track)
+            if self.audio:
+                pc.addTransceiver("audio", direction="recvonly")
+            if self.video:
+                pc.addTransceiver("video", direction="recvonly")
+            answer, resource, _, status = await self._offer(pc)
+            await pc.setRemoteDescription(RTCSessionDescription(sdp=answer, type="answer"))
+        except Exception:
+            # The provisional peer and URL belong only to this attempt. Do not
+            # change a previously successful session or mask the answer error.
+            try:
+                await pc.close()
+            except Exception:
+                pass
+            if status == 201 and resource:
+                try:
+                    loop = asyncio.get_running_loop()
+                    await asyncio.wait_for(loop.run_in_executor(
+                        None, _rollback_whep, self.endpoint, resource, self.token, self.headers
+                    ), timeout=4)
+                except Exception:
+                    pass
+            raise
         self.pc = pc
-        if self._on_track:
-            pc.on("track", self._on_track)
-        if self.audio:
-            pc.addTransceiver("audio", direction="recvonly")
-        if self.video:
-            pc.addTransceiver("video", direction="recvonly")
-        await self._negotiate(pc)
+        self.resource = resource
