@@ -78,6 +78,9 @@ class WHEPClient extends EventTarget {
         this._pendingCandidates = [];
         this._candidateTimer = null;
         this._stream = null;
+        this._generation = 0;
+        this._stopPromise = null;
+        this._cancelStreamWait = null;
     }
 
     /**
@@ -102,22 +105,28 @@ class WHEPClient extends EventTarget {
      * Start viewing the stream from the WHEP endpoint
      * @returns {Promise<MediaStream>} The received media stream
      */
+    _assertActive(generation) {
+        if (generation !== this._generation) throw new Error('WHEP view cancelled by stop');
+    }
+
     async view() {
         if (this.state !== 'idle') {
             throw new Error(`Cannot view in state: ${this.state}`);
         }
 
+        const generation = ++this._generation;
         this.state = 'connecting';
         this._emit('connecting');
         this._log('Connecting to WHEP endpoint:', this.endpoint);
 
         try {
+            this._assertActive(generation);
             // Create peer connection
-            this.pc = this._createPeerConnection();
+            const pc = this.pc = this._createPeerConnection();
 
             // Initialize stream upfront so callers always get a valid MediaStream
             // even if tracks arrive after view() returns (common with slow WHEP endpoints)
-            this._stream = new MediaStream();
+            const stream = this._stream = new MediaStream();
 
             // Set up event handlers
             this._setupPeerConnectionHandlers();
@@ -133,43 +142,51 @@ class WHEPClient extends EventTarget {
             }
 
             // Create offer
-            const offer = await this.pc.createOffer();
+            const offer = await pc.createOffer();
+            this._assertActive(generation);
             this._log('Created offer');
 
-            await this.pc.setLocalDescription(offer);
+            await pc.setLocalDescription(offer);
+            this._assertActive(generation);
 
             // Wait for ICE gathering if not using trickle ICE
             let sdp = offer.sdp;
             if (!this.options.trickleIce) {
-                await this._waitForIceGathering();
-                sdp = this.pc.localDescription.sdp;
+                await this._waitForIceGathering(pc);
+                this._assertActive(generation);
+                sdp = pc.localDescription.sdp;
             }
 
             // Send offer to WHEP endpoint
-            const response = await this._sendOffer(sdp);
+            const response = await this._sendOffer(sdp, generation);
+            this._assertActive(generation);
 
             if (response.counterOffer) {
-                await this._answerCounterOffer(response);
+                await this._answerCounterOffer(response, generation);
             } else {
-                await this.pc.setRemoteDescription({ type: 'answer', sdp: response.sdp });
+                await pc.setRemoteDescription({ type: 'answer', sdp: response.sdp });
             }
+            this._assertActive(generation);
 
             this._log('Remote description set');
 
             // Wait for stream to be ready
-            await this._waitForStream();
+            await this._waitForStream(stream);
+            this._assertActive(generation);
 
             this.state = 'connected';
             this._emit('connected', { resourceUrl: this.resourceUrl, stream: this._stream });
             this._log('Connected successfully');
 
-            return this._stream;
+            return stream;
 
         } catch (error) {
+            // A stopped operation must not emit errors or close a replacement.
+            if (generation !== this._generation) throw new Error('WHEP view cancelled by stop');
             this.state = 'error';
             this._emit('error', { error });
             this._log('View failed:', error);
-            await this.stop();
+            if (generation === this._generation) await this.stop();
             throw error;
         }
     }
@@ -184,7 +201,8 @@ class WHEPClient extends EventTarget {
 
     // draft-ietf-wish-whep-05 §4.3.2: answer the server's initial offer on
     // its session URL. Use a fresh peer so rejected-offer ICE is never sent.
-    async _answerCounterOffer({ sdp, resourceUrl, expiresAt }) {
+    async _answerCounterOffer({ sdp, resourceUrl, expiresAt }, generation) {
+        this._assertActive(generation);
         const rejectedPeer = this.pc;
         const pc = this._createPeerConnection();
         this.pc = pc;
@@ -193,6 +211,7 @@ class WHEPClient extends EventTarget {
         this._setupPeerConnectionHandlers(false);
 
         await pc.setRemoteDescription({ type: 'offer', sdp });
+        this._assertActive(generation);
         for (const transceiver of pc.getTransceivers()) {
             if (this.options[transceiver.receiver.track.kind]) {
                 transceiver.direction = 'recvonly';
@@ -200,11 +219,15 @@ class WHEPClient extends EventTarget {
                 transceiver.stop();
             }
         }
-        await pc.setLocalDescription(await pc.createAnswer());
+        const answer = await pc.createAnswer();
+        this._assertActive(generation);
+        await pc.setLocalDescription(answer);
+        this._assertActive(generation);
         if (!pc.getTransceivers().some(transceiver => transceiver.currentDirection === 'recvonly')) {
             throw new Error('WHEP counter-offer has no compatible requested media');
         }
         await this._waitForIceGathering(pc);
+        this._assertActive(generation);
         if (this.pc !== pc || pc.signalingState === 'closed') {
             throw new Error('WHEP connection stopped before answering counter-offer');
         }
@@ -218,6 +241,7 @@ class WHEPClient extends EventTarget {
             headers: { ...this._getAuthHeaders(), 'Content-Type': 'application/sdp' },
             body: pc.localDescription.sdp
         });
+        this._assertActive(generation);
         if (response.status !== 204) {
             throw new Error(`WHEP counter-offer answer failed: ${response.status}`);
         }
@@ -230,12 +254,15 @@ class WHEPClient extends EventTarget {
      */
     _setupPeerConnectionHandlers(trickleIce = this.options.trickleIce) {
         const pc = this.pc;
+        const generation = this._generation;
+        const stream = this._stream;
+        const active = () => this.pc === pc && this._generation === generation;
         // Handle incoming tracks
         pc.ontrack = (event) => {
-            if (this.pc !== pc || !this.options[event.track.kind]) return;
+            if (!active() || !this.options[event.track.kind]) return;
             this._log('Received track:', event.track.kind, event.track.id);
 
-            this._stream.addTrack(event.track);
+            stream.addTrack(event.track);
 
             this._emit('track', {
                 track: event.track,
@@ -247,28 +274,29 @@ class WHEPClient extends EventTarget {
         pc.onicecandidate = (event) => {
             // Always buffer candidates when trickle ICE is enabled
             // They will be sent once resourceUrl is available
-            if (this.pc === pc && event.candidate && trickleIce) {
+            if (active() && event.candidate && trickleIce) {
                 this._queueCandidate(event.candidate);
             }
         };
 
-        this.pc.oniceconnectionstatechange = () => {
-            if (!this.pc) return;
-            this._log('ICE state:', this.pc.iceConnectionState);
-            this._emit('icestate', { state: this.pc.iceConnectionState });
+        pc.oniceconnectionstatechange = () => {
+            if (!active()) return;
+            this._log('ICE state:', pc.iceConnectionState);
+            this._emit('icestate', { state: pc.iceConnectionState });
+            if (!active()) return;
 
-            if (this.pc.iceConnectionState === 'failed') {
+            if (pc.iceConnectionState === 'failed') {
                 this._emit('error', { error: new Error('ICE connection failed') });
             }
-            if (this.pc.iceConnectionState === 'disconnected') {
+            if (pc.iceConnectionState === 'disconnected') {
                 this._emit('disconnected');
             }
         };
 
-        this.pc.onconnectionstatechange = () => {
-            if (!this.pc) return;
-            this._log('Connection state:', this.pc.connectionState);
-            this._emit('connectionstate', { state: this.pc.connectionState });
+        pc.onconnectionstatechange = () => {
+            if (!active()) return;
+            this._log('Connection state:', pc.connectionState);
+            this._emit('connectionstate', { state: pc.connectionState });
         };
     }
 
@@ -278,10 +306,10 @@ class WHEPClient extends EventTarget {
      * since many endpoints only provide video or audio, not both)
      * @private
      */
-    _waitForStream() {
+    _waitForStream(stream = this._stream) {
         return new Promise((resolve) => {
             // Resolve immediately if we already have any track
-            if (this._stream && this._stream.getTracks().length > 0) {
+            if (stream && stream.getTracks().length > 0) {
                 resolve();
                 return;
             }
@@ -291,6 +319,8 @@ class WHEPClient extends EventTarget {
                 if (resolved) return;
                 resolved = true;
                 clearTimeout(timeout);
+                this.removeEventListener('track', onTrack);
+                if (this._cancelStreamWait === done) this._cancelStreamWait = null;
                 resolve();
             };
 
@@ -304,10 +334,10 @@ class WHEPClient extends EventTarget {
             // Resolve as soon as we get ANY track
             const onTrack = () => {
                 this._log('First track received, stream ready');
-                this.removeEventListener('track', onTrack);
                 done();
             };
 
+            this._cancelStreamWait = done;
             this.addEventListener('track', onTrack);
         });
     }
@@ -447,20 +477,25 @@ class WHEPClient extends EventTarget {
      * Send SDP offer to WHEP endpoint
      * @private
      */
-    async _sendOffer(sdp) {
-        this._log('Sending offer to', this.endpoint);
+    async _sendOffer(sdp, generation) {
+        const endpoint = this.endpoint;
+        const authHeaders = this._getAuthHeaders();
+        this._log('Sending offer to', endpoint);
 
-        const response = await fetch(this.endpoint, {
+        const response = await fetch(endpoint, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/sdp',
-                ...this._getAuthHeaders()
+                ...authHeaders
             },
             body: sdp
         });
 
         const contentType = response.headers.get('Content-Type') || '';
         if (response.status === 406 && /^application\/sdp(?:\s*;|$)/i.test(contentType.trim())) {
+            // A counter-offer is not yet an accepted session. Keep the
+            // existing expiry behavior for cancelled/unanswered offers.
+            this._assertActive(generation);
             const location = response.headers.get('Location');
             if (!location) throw new Error('WHEP counter-offer missing Location');
 
@@ -473,10 +508,12 @@ class WHEPClient extends EventTarget {
                 throw new Error('WHEP counter-offer expired or has an invalid expiry');
             }
 
+            const sdp = await response.text();
+            this._assertActive(generation);
             return {
                 counterOffer: true,
-                resourceUrl: new URL(location, response.url || this.endpoint).href,
-                sdp: await response.text(),
+                resourceUrl: new URL(location, response.url || endpoint).href,
+                sdp,
                 expiresAt: receivedAt + lifetimeMs
             };
         }
@@ -488,8 +525,20 @@ class WHEPClient extends EventTarget {
 
         // Get resource URL from Location header
         const location = response.headers.get('Location');
-        if (location) {
-            this.resourceUrl = new URL(location, this.endpoint).href;
+        const resourceUrl = location ? new URL(location, endpoint).href : null;
+        if (generation !== this._generation) {
+            // A successful delayed POST may allocate a session after Stop.
+            if (resourceUrl && resourceUrl !== this.resourceUrl) {
+                try {
+                    await fetch(resourceUrl, { method: 'DELETE', headers: authHeaders });
+                } catch (error) {
+                    this._log('Late resource DELETE failed:', error);
+                }
+            }
+            this._assertActive(generation);
+        }
+        if (resourceUrl) {
+            this.resourceUrl = resourceUrl;
             this._log('Resource URL:', this.resourceUrl);
 
             // Flush any ICE candidates that were buffered before resourceUrl was available
@@ -577,46 +626,45 @@ class WHEPClient extends EventTarget {
      * @returns {Promise<void>}
      */
     async stop() {
+        if (this._stopPromise) return this._stopPromise;
         this._log('Stopping');
+        ++this._generation;
+        this.state = 'stopping';
+        this._cancelStreamWait?.();
 
-        // Clear candidate timer
         if (this._candidateTimer) {
             clearTimeout(this._candidateTimer);
             this._candidateTimer = null;
         }
 
-        // Send DELETE to resource URL
-        if (this.resourceUrl) {
-            try {
-                await fetch(this.resourceUrl, {
-                    method: 'DELETE',
-                    headers: this._getAuthHeaders()
-                });
-                this._log('Sent DELETE to resource URL');
-            } catch (error) {
-                this._log('DELETE failed:', error);
-            }
-        }
-
-        // Stop all tracks
-        if (this._stream) {
-            for (const track of this._stream.getTracks()) {
-                track.stop();
-            }
-        }
-
-        // Close peer connection
-        if (this.pc) {
-            this.pc.close();
-            this.pc = null;
-        }
-
+        const pc = this.pc;
+        const stream = this._stream;
+        const resourceUrl = this.resourceUrl;
+        const headers = this._getAuthHeaders();
+        this.pc = null;
         this.resourceUrl = null;
         this.etag = null;
         this._pendingCandidates = [];
         this._stream = null;
-        this.state = 'idle'; // Reset to idle so client can be reused
-        this._emit('stopped');
+        this._stopPromise = Promise.resolve().then(async () => {
+            try {
+                if (resourceUrl) {
+                    try {
+                        await fetch(resourceUrl, { method: 'DELETE', headers });
+                        this._log('Sent DELETE to resource URL');
+                    } catch (error) {
+                        this._log('DELETE failed:', error);
+                    }
+                }
+                for (const track of stream?.getTracks() || []) track.stop();
+                pc?.close();
+            } finally {
+                this.state = 'idle';
+                this._stopPromise = null;
+                this._emit('stopped');
+            }
+        });
+        return this._stopPromise;
     }
 
     /**
