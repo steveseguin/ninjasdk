@@ -80,6 +80,8 @@ class WHIPClient extends EventTarget {
         this._pendingCandidates = [];
         this._candidateTimer = null;
         this._stream = null;
+        this._generation = 0;
+        this._stopPromise = null;
     }
 
     /**
@@ -105,6 +107,10 @@ class WHIPClient extends EventTarget {
      * @param {MediaStream} stream - The media stream to publish
      * @returns {Promise<void>}
      */
+    _assertActive(generation) {
+        if (generation !== this._generation) throw new Error('WHIP publish cancelled by stop');
+    }
+
     async publish(stream) {
         if (this.state !== 'idle') {
             throw new Error(`Cannot publish in state: ${this.state}`);
@@ -114,14 +120,16 @@ class WHIPClient extends EventTarget {
             throw new Error('Valid MediaStream required');
         }
 
+        const generation = ++this._generation;
         this._stream = stream;
         this.state = 'connecting';
         this._emit('connecting');
         this._log('Publishing stream with', stream.getTracks().length, 'tracks');
 
         try {
+            this._assertActive(generation);
             // Create peer connection
-            this.pc = new RTCPeerConnection({
+            const pc = this.pc = new RTCPeerConnection({
                 iceServers: this.options.iceServers,
                 bundlePolicy: 'max-bundle',
                 rtcpMuxPolicy: 'require'
@@ -133,7 +141,8 @@ class WHIPClient extends EventTarget {
             // Add tracks to peer connection
             for (const track of stream.getTracks()) {
                 this._log('Adding track:', track.kind, track.id);
-                const sender = this.pc.addTrack(track, stream);
+                this._assertActive(generation);
+                const sender = pc.addTrack(track, stream);
 
                 // Apply codec preferences if supported
                 if (track.kind === 'video' && this.options.videoCodec) {
@@ -145,7 +154,9 @@ class WHIPClient extends EventTarget {
             }
 
             // Create offer
-            const offer = await this.pc.createOffer();
+            this._assertActive(generation);
+            const offer = await pc.createOffer();
+            this._assertActive(generation);
             this._log('Created offer');
 
             // Modify SDP if needed (bitrate, etc.)
@@ -157,37 +168,44 @@ class WHIPClient extends EventTarget {
                 sdp = this._setBitrate(sdp, 'audio', this.options.audioBitrate);
             }
 
-            await this.pc.setLocalDescription({ type: 'offer', sdp });
+            await pc.setLocalDescription({ type: 'offer', sdp });
+            this._assertActive(generation);
 
             // Wait for ICE gathering if not using trickle ICE
             if (!this.options.trickleIce) {
-                await this._waitForIceGathering();
-                sdp = this.pc.localDescription.sdp;
+                await this._waitForIceGathering(pc);
+                this._assertActive(generation);
+                sdp = pc.localDescription.sdp;
             }
 
             // Send offer to WHIP endpoint
-            const response = await this._sendOffer(sdp);
+            const response = await this._sendOffer(sdp, generation);
+            this._assertActive(generation);
 
             // Set remote description
-            await this.pc.setRemoteDescription({
+            await pc.setRemoteDescription({
                 type: 'answer',
                 sdp: response.sdp
             });
+            this._assertActive(generation);
 
             this._log('Remote description set');
 
             // Apply bitrate limits via sender parameters
             await this._applyBitrateLimits();
+            this._assertActive(generation);
 
             this.state = 'connected';
             this._emit('connected', { resourceUrl: this.resourceUrl });
             this._log('Connected successfully');
 
         } catch (error) {
+            // A stopped operation cannot change state or stop a replacement.
+            if (generation !== this._generation) throw new Error('WHIP publish cancelled by stop');
             this.state = 'error';
             this._emit('error', { error });
             this._log('Publish failed:', error);
-            await this.stop();
+            if (generation === this._generation) await this.stop();
             throw error;
         }
     }
@@ -197,31 +215,35 @@ class WHIPClient extends EventTarget {
      * @private
      */
     _setupPeerConnectionHandlers() {
-        this.pc.onicecandidate = (event) => {
+        const pc = this.pc;
+        const generation = this._generation;
+        const active = () => this.pc === pc && this._generation === generation;
+        pc.onicecandidate = (event) => {
             // Always buffer candidates when trickle ICE is enabled
             // They will be sent once resourceUrl is available
-            if (event.candidate && this.options.trickleIce) {
+            if (active() && event.candidate && this.options.trickleIce) {
                 this._queueCandidate(event.candidate);
             }
         };
 
-        this.pc.oniceconnectionstatechange = () => {
-            if (!this.pc) return;
-            this._log('ICE state:', this.pc.iceConnectionState);
-            this._emit('icestate', { state: this.pc.iceConnectionState });
+        pc.oniceconnectionstatechange = () => {
+            if (!active()) return;
+            this._log('ICE state:', pc.iceConnectionState);
+            this._emit('icestate', { state: pc.iceConnectionState });
+            if (!active()) return;
 
-            if (this.pc.iceConnectionState === 'failed') {
+            if (pc.iceConnectionState === 'failed') {
                 this._emit('error', { error: new Error('ICE connection failed') });
             }
-            if (this.pc.iceConnectionState === 'disconnected') {
+            if (pc.iceConnectionState === 'disconnected') {
                 this._emit('disconnected');
             }
         };
 
-        this.pc.onconnectionstatechange = () => {
-            if (!this.pc) return;
-            this._log('Connection state:', this.pc.connectionState);
-            this._emit('connectionstate', { state: this.pc.connectionState });
+        pc.onconnectionstatechange = () => {
+            if (!active()) return;
+            this._log('Connection state:', pc.connectionState);
+            this._emit('connectionstate', { state: pc.connectionState });
         };
     }
 
@@ -324,27 +346,23 @@ class WHIPClient extends EventTarget {
      * Wait for ICE gathering to complete
      * @private
      */
-    _waitForIceGathering() {
+    _waitForIceGathering(pc = this.pc) {
         return new Promise((resolve) => {
-            if (this.pc.iceGatheringState === 'complete') {
+            if (pc.iceGatheringState === 'complete') {
                 resolve();
                 return;
             }
 
-            const checkState = () => {
-                if (this.pc.iceGatheringState === 'complete') {
-                    this.pc.removeEventListener('icegatheringstatechange', checkState);
-                    resolve();
-                }
-            };
-
-            this.pc.addEventListener('icegatheringstatechange', checkState);
-
-            // Timeout after 5 seconds
-            setTimeout(() => {
-                this.pc.removeEventListener('icegatheringstatechange', checkState);
+            const done = () => {
+                clearTimeout(timer);
+                pc.removeEventListener('icegatheringstatechange', checkState);
                 resolve();
-            }, 5000);
+            };
+            const checkState = () => {
+                if (pc.iceGatheringState === 'complete') done();
+            };
+            const timer = setTimeout(done, 5000);
+            pc.addEventListener('icegatheringstatechange', checkState);
         });
     }
 
@@ -364,14 +382,16 @@ class WHIPClient extends EventTarget {
      * Send SDP offer to WHIP endpoint
      * @private
      */
-    async _sendOffer(sdp) {
-        this._log('Sending offer to', this.endpoint);
+    async _sendOffer(sdp, generation) {
+        const endpoint = this.endpoint;
+        const authHeaders = this._getAuthHeaders();
+        this._log('Sending offer to', endpoint);
 
-        const response = await fetch(this.endpoint, {
+        const response = await fetch(endpoint, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/sdp',
-                ...this._getAuthHeaders()
+                ...authHeaders
             },
             body: sdp
         });
@@ -383,9 +403,21 @@ class WHIPClient extends EventTarget {
 
         // Get resource URL from Location header
         const location = response.headers.get('Location');
-        if (location) {
-            // Handle relative URLs
-            this.resourceUrl = new URL(location, this.endpoint).href;
+        const resourceUrl = location ? new URL(location, endpoint).href : null;
+        if (generation !== this._generation) {
+            // POST may allocate a resource even after Stop. Retire only the
+            // response's own URL, never the replacement session's state.
+            if (resourceUrl && resourceUrl !== this.resourceUrl) {
+                try {
+                    await fetch(resourceUrl, { method: 'DELETE', headers: authHeaders });
+                } catch (error) {
+                    this._log('Late resource DELETE failed:', error);
+                }
+            }
+            this._assertActive(generation);
+        }
+        if (resourceUrl) {
+            this.resourceUrl = resourceUrl;
             this._log('Resource URL:', this.resourceUrl);
 
             // Flush any ICE candidates that were buffered before resourceUrl was available
@@ -561,39 +593,44 @@ class WHIPClient extends EventTarget {
      * @returns {Promise<void>}
      */
     async stop() {
+        if (this._stopPromise) return this._stopPromise;
         this._log('Stopping');
+        ++this._generation;
+        this.state = 'stopping';
 
-        // Clear candidate timer
         if (this._candidateTimer) {
             clearTimeout(this._candidateTimer);
             this._candidateTimer = null;
         }
 
-        // Send DELETE to resource URL
-        if (this.resourceUrl) {
-            try {
-                await fetch(this.resourceUrl, {
-                    method: 'DELETE',
-                    headers: this._getAuthHeaders()
-                });
-                this._log('Sent DELETE to resource URL');
-            } catch (error) {
-                this._log('DELETE failed:', error);
-            }
-        }
-
-        // Close peer connection
-        if (this.pc) {
-            this.pc.close();
-            this.pc = null;
-        }
-
+        const pc = this.pc;
+        const resourceUrl = this.resourceUrl;
+        const headers = this._getAuthHeaders();
+        this.pc = null;
         this.resourceUrl = null;
         this.etag = null;
         this._pendingCandidates = [];
         this._stream = null;
-        this.state = 'idle'; // Reset to idle so client can be reused
-        this._emit('stopped');
+        // Keep a single cleanup in flight; no later start can be reset by
+        // a second Stop's DELETE response.
+        this._stopPromise = Promise.resolve().then(async () => {
+            try {
+                if (resourceUrl) {
+                    try {
+                        await fetch(resourceUrl, { method: 'DELETE', headers });
+                        this._log('Sent DELETE to resource URL');
+                    } catch (error) {
+                        this._log('DELETE failed:', error);
+                    }
+                }
+                pc?.close();
+            } finally {
+                this.state = 'idle';
+                this._stopPromise = null;
+                this._emit('stopped');
+            }
+        });
+        return this._stopPromise;
     }
 
     /**

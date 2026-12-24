@@ -461,3 +461,113 @@ test('an active reconnect still retries a failed connection', async t => {
     assert.equal(restored, true);
     assert.equal(sdk._isReconnecting, false);
 });
+
+
+// WHIP has a separate HTTP negotiation lifecycle from the core SDK.
+// Stub the browser objects and HTTP transport; never contact a media service.
+function mockWhip() {
+    const vm = require('node:vm');
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const peers = [], requests = [];
+    class MediaStreamMock { getTracks() { return []; } }
+    class PeerMock {
+        constructor() { this.iceGatheringState = 'complete'; this.answers = []; peers.push(this); }
+        async createOffer() { return {sdp: 'offer-' + peers.indexOf(this)}; }
+        async setLocalDescription(desc) { this.localDescription = desc; }
+        async setRemoteDescription(desc) { this.answers.push(desc.sdp); }
+        getSenders() { return []; }
+        close() { this.closed = true; }
+    }
+    const context = vm.createContext({module: {exports:{}}, EventTarget, CustomEvent,
+        RTCPeerConnection: PeerMock, MediaStream: MediaStreamMock, URL,
+        setTimeout, clearTimeout,
+        fetch(url, options) {
+            const request = deferred();
+            requests.push({url, ...options, ...request});
+            if (options.method === 'DELETE') request.resolve({ok:true});
+            return request.promise;
+        }
+    });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../whip-client.js'), 'utf8'), context);
+    const client = new context.module.exports('https://example.invalid/whip', {iceServers: [], authToken:'fake-token'});
+    function reply(request, id) {
+        request.resolve({ok:true, headers:{get: name => name === 'Location' ? '/session/'+id : null},
+            text: async () => 'answer-'+id});
+    }
+    return {client, peers, requests, reply, stream: new MediaStreamMock()};
+}
+
+for (const outcome of ['success', 'failure']) {
+    test('WHIP Stop/restart ignores a late ' + outcome + ' from the previous POST', async () => {
+        const {client, peers, requests, reply, stream} = mockWhip();
+        const events = [];
+        for (const type of ['connected','error','stopped']) client.addEventListener(type, () => events.push(type));
+        const first = client.publish(stream).then(() => null, error => error);
+        await flush();
+        assert.equal(requests.length, 1);
+        const oldPeer = peers[0];
+        await client.stop();
+        assert.equal(oldPeer.closed, true);
+        const second = client.publish(stream);
+        await flush();
+        assert.equal(requests.length, 2);
+        const replacement = peers[1];
+        if (outcome === 'success') reply(requests[0], 'A');
+        else requests[0].reject(new Error('old request failed'));
+        const error = await first;
+        assert.match(error?.message || '', /cancelled by stop/);
+        assert.equal(client.pc, replacement);
+        assert.equal(client.state, 'connecting');
+        assert.equal(replacement.closed, undefined);
+        assert.equal(replacement.answers.length, 0);
+        assert.deepEqual(events, ['stopped']);
+        const deleted = requests.filter(r => r.method === 'DELETE');
+        assert.deepEqual(deleted.map(r => r.url), outcome === 'success' ? ['https://example.invalid/session/A'] : []);
+        if (deleted.length) assert.equal(deleted[0].headers.Authorization, 'Bearer fake-token');
+        reply(requests[1], 'B');
+        await second;
+        assert.deepEqual(replacement.answers, ['answer-B']);
+        assert.equal(client.resourceUrl, 'https://example.invalid/session/B');
+        assert.equal(client.state, 'connected');
+        await client.stop();
+        assert.deepEqual(requests.filter(r => r.method === 'DELETE').map(r => r.url),
+            outcome === 'success' ? ['https://example.invalid/session/A','https://example.invalid/session/B'] :
+            ['https://example.invalid/session/B']);
+        assert.deepEqual(events, ['stopped','connected','stopped']);
+    });
+}
+test('WHIP ordinary start failure still cleans up its own peer', async () => {
+    const {client, peers, requests, stream} = mockWhip();
+    const result = assert.rejects(client.publish(stream), /endpoint failure/);
+    await flush(); requests[0].reject(new Error('endpoint failure'));
+    await result; assert.equal(peers[0].closed, true); assert.equal(client.state, 'idle');
+});
+test('WHIP duplicate Stop performs one DELETE and one stopped event', async () => {
+    const {client, requests, reply, stream} = mockWhip();
+    let stopped = 0; client.addEventListener('stopped', () => stopped++);
+    const started = client.publish(stream);
+    await flush(); reply(requests[0], 'A'); await started;
+    await Promise.all([client.stop(),client.stop()]);
+    assert.equal(requests.filter(r => r.method === 'DELETE').length, 1);
+    assert.equal(stopped, 1);
+});
+
+test('WHIP old peer ICE callbacks cannot enqueue candidates or emit replacement events', async () => {
+    const {client, peers, requests, stream, reply} = mockWhip();
+    const first = client.publish(stream).catch(error => error);
+    await flush();
+    const oldIce = peers[0].onicecandidate;
+    const oldState = peers[0].oniceconnectionstatechange;
+    await client.stop();
+    const second = client.publish(stream);
+    await flush();
+    let states = 0;
+    client.addEventListener('icestate', () => states++);
+    oldIce({candidate:{candidate:'old'}});
+    oldState();
+    assert.equal(client._pendingCandidates.length, 0);
+    assert.equal(states, 0);
+    requests[0].reject(new Error('old request failed')); await first;
+    reply(requests[1], 'B'); await second; await client.stop();
+});
