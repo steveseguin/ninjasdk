@@ -1,4 +1,4 @@
-name: Verify delayed WHIP POST ownership offline
+name: Verify stacked WHEP cancellation and counteroffer offline
 on:
   push:
     branches: [dot/verify-whip-stop-restart]
@@ -6,25 +6,32 @@ permissions:
   contents: read
 jobs:
   exact:
+    strategy:
+      matrix:
+        node: [18, 20]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          persist-credentials: false
-      - name: Exact stock and candidate with mocked peer and fetch
+          node-version: ${{ matrix.node }}
+      - name: Test exact counteroffer baseline and stacked candidate
+        shell: bash
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin c0f326583b96de8278f8ce0d60f2898af7945cd8
-          cp whip-client.js /tmp/candidate-whip.js
-          git cat-file blob c0f326583b96de8278f8ce0d60f2898af7945cd8:whip-client.js > whip-client.js
-          if node --test --test-name-pattern='WHIP' tests/sdk-reconnect-cancellation.test.js > /tmp/stock.log 2>&1; then
-            cat /tmp/stock.log
-            exit 1
+          git init
+          git remote add origin https://github.com/steveseguin/ninjasdk.git
+          git fetch --no-tags --depth=1 origin c05c81e90a581b56b5c7e02ce135b1104c4a012b 2b1dd2dfafba29eaa4b66ae663480c5eb734bafc
+          mkdir -p tests
+          git cat-file blob c05c81e90a581b56b5c7e02ce135b1104c4a012b:package.json > package.json
+          git cat-file blob c05c81e90a581b56b5c7e02ce135b1104c4a012b:whep-client.js > whep-client.js
+          git cat-file blob 2b1dd2dfafba29eaa4b66ae663480c5eb734bafc:tests/whep-negotiation.test.cjs > tests/whep-negotiation.test.cjs
+          if node --test tests/whep-negotiation.test.cjs > /tmp/stock.log 2>&1; then
+            cat /tmp/stock.log; exit 1
           fi
           cat /tmp/stock.log
-          grep -F '# fail 4' /tmp/stock.log
-          grep -F '# pass 1' /tmp/stock.log
-          cp /tmp/candidate-whip.js whip-client.js
-          node --check whip-client.js
-          node --test tests/sdk-reconnect-cancellation.test.js
+          grep -F '# fail 7' /tmp/stock.log
+          grep -F '# pass 8' /tmp/stock.log
+          git cat-file blob 2b1dd2dfafba29eaa4b66ae663480c5eb734bafc:whep-client.js > whep-client.js
+          node --check whep-client.js
+          node --test tests/whep-negotiation.test.cjs
