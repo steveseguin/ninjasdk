@@ -263,3 +263,96 @@ func sanitizeDeleteTransportError(err error) error {
 	}
 	return fmt.Errorf("vdoninja: delete resource failed: %w", err)
 }
+
+const defaultWHEPRollbackTimeout = 5 * time.Second
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func sameOriginHTTPURL(endpoint, target string) bool {
+	base, err := url.Parse(endpoint)
+	if err != nil || !base.IsAbs() {
+		return false
+	}
+	dest, err := url.Parse(target)
+	if err != nil || !dest.IsAbs() {
+		return false
+	}
+	bs := strings.ToLower(base.Scheme)
+	ds := strings.ToLower(dest.Scheme)
+	if (bs != "http" && bs != "https") || bs != ds {
+		return false
+	}
+	if !strings.EqualFold(base.Hostname(), dest.Hostname()) {
+		return false
+	}
+	if effectivePort(base) != effectivePort(dest) {
+		return false
+	}
+	if dest.User != nil {
+		if base.User == nil || dest.User.String() != base.User.String() {
+			return false
+		}
+	}
+	return true
+}
+
+// rollbackWHEPResource sends at most one bounded, best-effort DELETE to a
+// validated same-origin WHEP resource URL without following redirects or
+// masking the caller's negotiation error.
+func rollbackWHEPResource(ctx context.Context, client *http.Client, endpoint, resource, token string, headers map[string]string, timeout time.Duration) {
+	if resource == "" || !sameOriginHTTPURL(endpoint, resource) {
+		return
+	}
+	if timeout <= 0 {
+		timeout = defaultWHEPRollbackTimeout
+	}
+	var transport http.RoundTripper
+	if client != nil {
+		transport = client.Transport
+		if client.Timeout > 0 && client.Timeout < timeout {
+			timeout = client.Timeout
+		}
+	}
+	rollbackClient := &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	rctx, cancel := context.WithTimeout(baseCtx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodDelete, resource, nil)
+	if err != nil {
+		return
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	res, err := rollbackClient.Do(req)
+	if err != nil {
+		return
+	}
+	if res.Body != nil {
+		_ = res.Body.Close()
+	}
+}

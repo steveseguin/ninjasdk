@@ -5,11 +5,59 @@ package vdoninja
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/pion/webrtc/v4"
 )
+
+type whepPeer interface {
+	AddTransceiverFromKind(webrtc.RTPCodecType, ...webrtc.RTPTransceiverInit) (*webrtc.RTPTransceiver, error)
+	CreateOffer(*webrtc.OfferOptions) (webrtc.SessionDescription, error)
+	SetLocalDescription(webrtc.SessionDescription) error
+	GatheringComplete() <-chan struct{}
+	LocalDescription() *webrtc.SessionDescription
+	SetRemoteDescription(webrtc.SessionDescription) error
+	Close() error
+	raw() *webrtc.PeerConnection
+}
+
+type pionWhepPeer struct {
+	pc *webrtc.PeerConnection
+}
+
+func (p *pionWhepPeer) AddTransceiverFromKind(kind webrtc.RTPCodecType, init ...webrtc.RTPTransceiverInit) (*webrtc.RTPTransceiver, error) {
+	return p.pc.AddTransceiverFromKind(kind, init...)
+}
+
+func (p *pionWhepPeer) CreateOffer(opts *webrtc.OfferOptions) (webrtc.SessionDescription, error) {
+	return p.pc.CreateOffer(opts)
+}
+
+func (p *pionWhepPeer) SetLocalDescription(desc webrtc.SessionDescription) error {
+	return p.pc.SetLocalDescription(desc)
+}
+
+func (p *pionWhepPeer) GatheringComplete() <-chan struct{} {
+	return webrtc.GatheringCompletePromise(p.pc)
+}
+
+func (p *pionWhepPeer) LocalDescription() *webrtc.SessionDescription {
+	return p.pc.LocalDescription()
+}
+
+func (p *pionWhepPeer) SetRemoteDescription(desc webrtc.SessionDescription) error {
+	return p.pc.SetRemoteDescription(desc)
+}
+
+func (p *pionWhepPeer) Close() error {
+	return p.pc.Close()
+}
+
+func (p *pionWhepPeer) raw() *webrtc.PeerConnection { return p.pc }
 
 // WHEPOptions configures a WHEPClient.
 type WHEPOptions struct {
@@ -27,11 +75,15 @@ type WHEPOptions struct {
 
 // WHEPClient consumes media from a WHEP (WebRTC-HTTP egress) endpoint.
 type WHEPClient struct {
-	Endpoint string
-	opts     WHEPOptions
-	pc       *webrtc.PeerConnection
-	resource string
-	onTrack  func(*webrtc.TrackRemote, *webrtc.RTPReceiver)
+	Endpoint        string
+	opts            WHEPOptions
+	mu              sync.Mutex
+	pc              *webrtc.PeerConnection
+	closer          io.Closer
+	resource        string
+	onTrack         func(*webrtc.TrackRemote, *webrtc.RTPReceiver)
+	newPeer         func() (whepPeer, error)
+	rollbackTimeout time.Duration
 }
 
 // NewWHEPClient creates a client for an endpoint URL.
@@ -52,61 +104,110 @@ func NewWHEPClient(endpoint string, opts WHEPOptions) *WHEPClient {
 }
 
 // OnTrack registers the callback invoked for each incoming track. Call it before View.
-func (w *WHEPClient) OnTrack(f func(*webrtc.TrackRemote, *webrtc.RTPReceiver)) { w.onTrack = f }
+func (w *WHEPClient) OnTrack(f func(*webrtc.TrackRemote, *webrtc.RTPReceiver)) {
+	w.mu.Lock()
+	w.onTrack = f
+	w.mu.Unlock()
+}
 
 // PeerConnection returns the underlying peer connection after View.
-func (w *WHEPClient) PeerConnection() *webrtc.PeerConnection { return w.pc }
+func (w *WHEPClient) PeerConnection() *webrtc.PeerConnection {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.pc
+}
+
+func (w *WHEPClient) createPeer() (whepPeer, error) {
+	if w.newPeer != nil {
+		return w.newPeer()
+	}
+	api := w.opts.API
+	if api == nil {
+		api = webrtc.NewAPI()
+	}
+	pc, err := api.NewPeerConnection(webrtc.Configuration{ICEServers: w.opts.ICEServers})
+	if err != nil {
+		return nil, err
+	}
+	w.mu.Lock()
+	onTrack := w.onTrack
+	w.mu.Unlock()
+	if onTrack != nil {
+		pc.OnTrack(onTrack)
+	}
+	return &pionWhepPeer{pc: pc}, nil
+}
 
 // View negotiates with the endpoint and starts receiving.
+//
+// If the WHEP endpoint allocates a session resource (HTTP 2xx with a Location
+// header) but applying the answer fails locally, View closes that attempt's
+// peer connection and sends one bounded best-effort DELETE to the validated
+// same-origin session URL without masking the negotiation error or clobbering
+// any other attempt's handle.
 func (w *WHEPClient) View(ctx context.Context) error {
-	pc, err := w.opts.API.NewPeerConnection(webrtc.Configuration{ICEServers: w.opts.ICEServers})
+	peer, err := w.createPeer()
 	if err != nil {
 		return err
 	}
-	w.pc = pc
-	if w.onTrack != nil {
-		pc.OnTrack(w.onTrack)
-	}
 	recv := webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}
 	if w.opts.Audio == nil || *w.opts.Audio {
-		if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, recv); err != nil {
-			_ = pc.Close()
+		if _, err := peer.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, recv); err != nil {
+			_ = peer.Close()
 			return err
 		}
 	}
 	if w.opts.Video == nil || *w.opts.Video {
-		if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, recv); err != nil {
-			_ = pc.Close()
+		if _, err := peer.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, recv); err != nil {
+			_ = peer.Close()
 			return err
 		}
 	}
-	offer, err := pc.CreateOffer(nil)
+	offer, err := peer.CreateOffer(nil)
 	if err != nil {
-		_ = pc.Close()
+		_ = peer.Close()
 		return err
 	}
-	gathered := webrtc.GatheringCompletePromise(pc)
-	if err := pc.SetLocalDescription(offer); err != nil {
-		_ = pc.Close()
+	gathered := peer.GatheringComplete()
+	if err := peer.SetLocalDescription(offer); err != nil {
+		_ = peer.Close()
 		return err
+	}
+	gatherTimeout := w.opts.GatherTimeout
+	if gatherTimeout <= 0 {
+		gatherTimeout = 3 * time.Second
 	}
 	select {
 	case <-gathered:
-	case <-time.After(w.opts.GatherTimeout):
+	case <-time.After(gatherTimeout):
 	case <-ctx.Done():
-		_ = pc.Close()
+		_ = peer.Close()
 		return ctx.Err()
 	}
-	resource, _, resp, err := postSDP(ctx, w.opts.HTTPClient, w.Endpoint, w.opts.AuthToken, w.opts.Headers, pc.LocalDescription().SDP)
+	local := peer.LocalDescription()
+	if local == nil {
+		_ = peer.Close()
+		return errors.New("vdoninja: no local description")
+	}
+	httpClient := w.opts.HTTPClient
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+	resource, _, resp, err := postSDP(ctx, httpClient, w.Endpoint, w.opts.AuthToken, w.opts.Headers, local.SDP)
 	if err != nil {
-		_ = pc.Close()
+		_ = peer.Close()
 		return err
 	}
+	if err := peer.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: resp.answer}); err != nil {
+		_ = peer.Close()
+		rollbackWHEPResource(ctx, httpClient, w.Endpoint, resource, w.opts.AuthToken, w.opts.Headers, w.rollbackTimeout)
+		return err
+	}
+	w.mu.Lock()
+	w.pc = peer.raw()
+	w.closer = peer
 	w.resource = resource
-	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: resp.answer}); err != nil {
-		_ = pc.Close()
-		return err
-	}
+	w.mu.Unlock()
 	return nil
 }
 
@@ -117,5 +218,16 @@ func (w *WHEPClient) View(ctx context.Context) error {
 // status or transport error is returned while still closing the local peer
 // connection (preserving the DELETE error if both fail).
 func (w *WHEPClient) Stop(ctx context.Context) error {
-	return stopResource(ctx, w.opts.HTTPClient, w.resource, w.opts.AuthToken, w.opts.Headers, w.pc)
+	w.mu.Lock()
+	resource := w.resource
+	pc := w.pc
+	closer := w.closer
+	w.resource = ""
+	w.pc = nil
+	w.closer = nil
+	w.mu.Unlock()
+	if closer == nil && pc != nil {
+		closer = pc
+	}
+	return stopResourceWithCloser(ctx, w.opts.HTTPClient, resource, w.opts.AuthToken, w.opts.Headers, closer)
 }
