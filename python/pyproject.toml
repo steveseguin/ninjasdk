@@ -20,7 +20,10 @@ classifiers = [
 dependencies = [
     "aiortc>=1.9",
     "websockets>=12",
-    "cryptography>=41",
+    # aiortc 1.15.0 (last release supporting Python <3.11; 1.17.1+ requires >=3.11)
+    # fails DTLS handshakes under cryptography >=51 (OpenSSL 4.1). Keep 3.11+ unconstrained.
+    "cryptography>=41,<51; python_version < '3.11'",
+    "cryptography>=41; python_version >= '3.11'",
 ]
 
 [project.optional-dependencies]
