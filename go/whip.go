@@ -119,6 +119,11 @@ func (w *WHIPClient) negotiate(ctx context.Context, pc *webrtc.PeerConnection) e
 }
 
 // Stop deletes the WHIP resource and closes the peer connection.
+//
+// HTTP 2xx responses and idempotent 404 Not Found / 410 Gone responses
+// (resource already deleted or expired) are treated as success. Any other HTTP
+// status or transport error is returned while still closing the local peer
+// connection (preserving the DELETE error if both fail).
 func (w *WHIPClient) Stop(ctx context.Context) error {
 	return stopResource(ctx, w.opts.HTTPClient, w.resource, w.opts.AuthToken, w.opts.Headers, w.pc)
 }
@@ -192,11 +197,29 @@ func postSDP(ctx context.Context, client *http.Client, endpoint, token string, h
 	return resource, etag, resp, nil
 }
 
+// stopResource deletes the remote WHIP/WHEP resource (when non-empty) and
+// always closes the local peer connection (when non-nil). HTTP 2xx and
+// idempotent 404 Not Found / 410 Gone responses succeed; any other non-2xx
+// status returns a status-code-only error without leaking credentials or
+// response bodies.
 func stopResource(ctx context.Context, client *http.Client, resource, token string, headers map[string]string, pc *webrtc.PeerConnection) error {
+	var closer io.Closer
+	if pc != nil {
+		closer = pc
+	}
+	return stopResourceWithCloser(ctx, client, resource, token, headers, closer)
+}
+
+func stopResourceWithCloser(ctx context.Context, client *http.Client, resource, token string, headers map[string]string, closer io.Closer) error {
 	var err error
 	if resource != "" {
+		if client == nil {
+			client = http.DefaultClient
+		}
 		req, rerr := http.NewRequestWithContext(ctx, http.MethodDelete, resource, nil)
-		if rerr == nil {
+		if rerr != nil {
+			err = sanitizeDeleteRequestError(rerr)
+		} else {
 			if token != "" {
 				req.Header.Set("Authorization", "Bearer "+token)
 			}
@@ -204,16 +227,39 @@ func stopResource(ctx context.Context, client *http.Client, resource, token stri
 				req.Header.Set(k, v)
 			}
 			if res, derr := client.Do(req); derr != nil {
-				err = derr
+				err = sanitizeDeleteTransportError(derr)
 			} else {
-				res.Body.Close()
+				if res.Body != nil {
+					_ = res.Body.Close()
+				}
+				if (res.StatusCode < 200 || res.StatusCode >= 300) &&
+					res.StatusCode != http.StatusNotFound &&
+					res.StatusCode != http.StatusGone {
+					err = fmt.Errorf("vdoninja: delete resource returned HTTP %d", res.StatusCode)
+				}
 			}
 		}
 	}
-	if pc != nil {
-		if cerr := pc.Close(); cerr != nil && err == nil {
+	if closer != nil {
+		if cerr := closer.Close(); cerr != nil && err == nil {
 			err = cerr
 		}
 	}
 	return err
+}
+
+func sanitizeDeleteRequestError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return fmt.Errorf("vdoninja: invalid delete resource URL: %w", urlErr.Err)
+	}
+	return errors.New("vdoninja: invalid delete resource request")
+}
+
+func sanitizeDeleteTransportError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return fmt.Errorf("vdoninja: delete resource failed: %w", urlErr.Err)
+	}
+	return fmt.Errorf("vdoninja: delete resource failed: %w", err)
 }

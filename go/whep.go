@@ -111,6 +111,11 @@ func (w *WHEPClient) View(ctx context.Context) error {
 }
 
 // Stop deletes the WHEP resource and closes the peer connection.
+//
+// HTTP 2xx responses and idempotent 404 Not Found / 410 Gone responses
+// (resource already deleted or expired) are treated as success. Any other HTTP
+// status or transport error is returned while still closing the local peer
+// connection (preserving the DELETE error if both fail).
 func (w *WHEPClient) Stop(ctx context.Context) error {
 	return stopResource(ctx, w.opts.HTTPClient, w.resource, w.opts.AuthToken, w.opts.Headers, w.pc)
 }

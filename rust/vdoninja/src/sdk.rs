@@ -330,6 +330,21 @@ struct PcHandler {
     conn: Arc<OnceLock<Weak<Connection>>>,
 }
 
+/// Removes a single `pending_requests` entry if `VdoNinja::request` is dropped,
+/// canceled, fails to send, or times out.
+struct PendingRequestGuard {
+    inner: Arc<Inner>,
+    id: String,
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.inner.st.lock() {
+            st.pending_requests.remove(&self.id);
+        }
+    }
+}
+
 impl PcHandler {
     fn get(&self) -> Option<(Arc<Inner>, Arc<Connection>)> {
         let inner = self.inner.upgrade()?;
@@ -760,6 +775,24 @@ impl VdoNinja {
         target_uuid: &str,
         timeout: Duration,
     ) -> Result<Value> {
+        self.request_with_sender(request_type, data, target_uuid, timeout, |msg| {
+            self.send_data_to(target_uuid, msg)
+        })
+        .await
+    }
+
+    async fn request_with_sender<F, Fut>(
+        &self,
+        request_type: &str,
+        data: Value,
+        target_uuid: &str,
+        timeout: Duration,
+        send: F,
+    ) -> Result<Value>
+    where
+        F: FnOnce(Value) -> Fut,
+        Fut: Future<Output = bool>,
+    {
         let id = generate_uuid();
         let (tx, rx) = oneshot::channel();
         self.inner
@@ -768,20 +801,24 @@ impl VdoNinja {
             .unwrap()
             .pending_requests
             .insert(id.clone(), (target_uuid.to_string(), tx));
-        let sent = self
-            .send_data_to(target_uuid, json!({"type": "request", "requestType": request_type, "requestId": id, "data": data}))
-            .await;
+        let _pending_guard = PendingRequestGuard {
+            inner: Arc::clone(&self.inner),
+            id: id.clone(),
+        };
+        let sent = send(json!({
+            "type": "request",
+            "requestType": request_type,
+            "requestId": id,
+            "data": data,
+        }))
+        .await;
         if !sent {
-            self.inner.st.lock().unwrap().pending_requests.remove(&id);
             return Err(Error::NoDataChannel);
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Error::Cancelled),
-            Err(_) => {
-                self.inner.st.lock().unwrap().pending_requests.remove(&id);
-                Err(Error::RequestTimeout(request_type.to_string()))
-            }
+            Err(_) => Err(Error::RequestTimeout(request_type.to_string())),
         }
     }
 
@@ -4586,6 +4623,266 @@ mod protocol_tests {
             wire.try_recv().is_err(),
             "bye sent on signaling without a control channel"
         );
+    }
+
+    #[tokio::test]
+    async fn request_drop_during_suspended_send_cleans_pending_entry() {
+        let sdk = VdoNinja::new(Options::default());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_tx = Arc::clone(&entered);
+
+        let mut req_fut = Box::pin(sdk.request_with_sender(
+            "echo",
+            json!({"k": 1}),
+            "peer-a",
+            Duration::from_secs(30),
+            move |_msg| async move {
+                entered_tx.notify_one();
+                std::future::pending::<bool>().await
+            },
+        ));
+
+        tokio::select! {
+            _ = &mut req_fut => panic!("suspended send should not complete"),
+            _ = entered.notified() => {}
+        }
+
+        assert_eq!(sdk.inner.st.lock().unwrap().pending_requests.len(), 1);
+        drop(req_fut);
+        assert!(
+            sdk.inner.st.lock().unwrap().pending_requests.is_empty(),
+            "dropping request future while suspended in send must remove its pending entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_repeated_caller_cancellation_does_not_leak_pending_entries() {
+        let sdk = VdoNinja::new(Options::default());
+        sdk.inner.st.lock().unwrap().connected = true;
+
+        for i in 0..100 {
+            let sent = Arc::new(tokio::sync::Notify::new());
+            let sent_tx = Arc::clone(&sent);
+            let req = sdk.request_with_sender(
+                "ping",
+                json!({"seq": i}),
+                "peer-a",
+                Duration::from_millis(40),
+                move |_msg| async move {
+                    sent_tx.notify_one();
+                    true
+                },
+            );
+
+            if i % 2 == 0 {
+                let mut req = Box::pin(req);
+                tokio::select! {
+                    biased;
+                    res = &mut req => panic!("unexpected completion without reply: {res:?}"),
+                    _ = sent.notified() => {}
+                }
+                drop(req);
+            } else {
+                let res = tokio::time::timeout(Duration::from_millis(1), req).await;
+                assert!(res.is_err(), "outer caller timeout should cancel request");
+            }
+            assert!(
+                sdk.inner.st.lock().unwrap().pending_requests.is_empty(),
+                "pending_requests leaked after cancellation iteration {i}"
+            );
+        }
+
+        // Wait past the inner 40ms timeout to verify no stale entry reappears.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(sdk.inner.st.lock().unwrap().pending_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn request_cancel_preserves_other_live_request_and_ignores_late_reply() {
+        let sdk = VdoNinja::new(Options::default());
+        let (id_a_tx, id_a_rx) = oneshot::channel::<String>();
+        let (id_b_tx, id_b_rx) = oneshot::channel::<String>();
+
+        let mut req_a = Box::pin(sdk.request_with_sender(
+            "opA",
+            json!({"n": 1}),
+            "peer-1",
+            Duration::from_secs(10),
+            move |msg| async move {
+                let _ = id_a_tx.send(msg["requestId"].as_str().unwrap().to_string());
+                true
+            },
+        ));
+        let mut req_b = Box::pin(sdk.request_with_sender(
+            "opB",
+            json!({"n": 2}),
+            "peer-1",
+            Duration::from_secs(10),
+            move |msg| async move {
+                let _ = id_b_tx.send(msg["requestId"].as_str().unwrap().to_string());
+                true
+            },
+        ));
+
+        let id_a = tokio::select! {
+            _ = &mut req_a => panic!("req_a completed early"),
+            id = id_a_rx => id.unwrap(),
+        };
+        let id_b = tokio::select! {
+            _ = &mut req_b => panic!("req_b completed early"),
+            id = id_b_rx => id.unwrap(),
+        };
+        assert_eq!(sdk.inner.st.lock().unwrap().pending_requests.len(), 2);
+
+        // Cancel only req_a; req_b must stay pending.
+        drop(req_a);
+        {
+            let st = sdk.inner.st.lock().unwrap();
+            assert_eq!(st.pending_requests.len(), 1);
+            assert!(!st.pending_requests.contains_key(&id_a));
+            assert!(st.pending_requests.contains_key(&id_b));
+        }
+
+        // Late reply for canceled req_a is silently ignored.
+        sdk.inner
+            .handle_data_message(
+                &json!({"type": "response", "requestId": id_a, "data": {"stale": true}}),
+                "peer-1".into(),
+            )
+            .await;
+        assert_eq!(sdk.inner.st.lock().unwrap().pending_requests.len(), 1);
+
+        // Reply for req_b from the wrong sender UUID must not satisfy req_b.
+        sdk.inner
+            .handle_data_message(
+                &json!({"type": "response", "requestId": id_b, "data": {"spoof": true}}),
+                "peer-wrong".into(),
+            )
+            .await;
+        assert_eq!(sdk.inner.st.lock().unwrap().pending_requests.len(), 1);
+
+        // Genuine reply for req_b resolves only req_b.
+        sdk.inner
+            .handle_data_message(
+                &json!({"type": "response", "requestId": id_b, "data": {"ok": 42}}),
+                "peer-1".into(),
+            )
+            .await;
+        let out = req_b.await.expect("live request should receive its reply");
+        assert_eq!(out, json!({"ok": 42}));
+        assert!(sdk.inner.st.lock().unwrap().pending_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn request_standard_outcomes_unchanged() {
+        let sdk = VdoNinja::new(Options::default());
+
+        // 1. Send failure -> Error::NoDataChannel, 0 pending.
+        let err = sdk
+            .request(
+                "no-channel",
+                json!({}),
+                "missing-peer",
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::NoDataChannel), "got {err:?}");
+        assert!(sdk.inner.st.lock().unwrap().pending_requests.is_empty());
+
+        // 2. Internal timeout -> Error::RequestTimeout, 0 pending.
+        let err = sdk
+            .request_with_sender(
+                "slow-op",
+                json!({}),
+                "peer-1",
+                Duration::from_millis(20),
+                |_| async { true },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::RequestTimeout(ref name) if name == "slow-op"),
+            "got {err:?}"
+        );
+        assert!(sdk.inner.st.lock().unwrap().pending_requests.is_empty());
+
+        // 3. Success response -> Ok(payload), 0 pending.
+        let inner_ok = Arc::clone(&sdk.inner);
+        let ok = sdk
+            .request_with_sender(
+                "ok-op",
+                json!({}),
+                "peer-1",
+                Duration::from_secs(1),
+                move |msg| async move {
+                    let rid = msg["requestId"].as_str().unwrap().to_string();
+                    tokio::spawn(async move {
+                        inner_ok
+                            .handle_data_message(
+                                &json!({"type": "response", "requestId": rid, "data": {"pong": true}}),
+                                "peer-1".into(),
+                            )
+                            .await;
+                    });
+                    true
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok, json!({"pong": true}));
+        assert!(sdk.inner.st.lock().unwrap().pending_requests.is_empty());
+
+        // 4. Remote error response -> Error::Remote, 0 pending.
+        let inner_err = Arc::clone(&sdk.inner);
+        let err = sdk
+            .request_with_sender(
+                "err-op",
+                json!({}),
+                "peer-1",
+                Duration::from_secs(1),
+                move |msg| async move {
+                    let rid = msg["requestId"].as_str().unwrap().to_string();
+                    tokio::spawn(async move {
+                        inner_err
+                            .handle_data_message(
+                                &json!({"type": "response", "requestId": rid, "data": {"error": "denied"}}),
+                                "peer-1".into(),
+                            )
+                            .await;
+                    });
+                    true
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Remote(ref m) if m == "denied"),
+            "got {err:?}"
+        );
+        assert!(sdk.inner.st.lock().unwrap().pending_requests.is_empty());
+
+        // 5. Disconnect while pending -> Error::Cancelled, 0 pending.
+        let (sent_tx, sent_rx) = oneshot::channel();
+        let mut pending = Box::pin(sdk.request_with_sender(
+            "dc-op",
+            json!({}),
+            "peer-1",
+            Duration::from_secs(10),
+            move |_msg| async move {
+                let _ = sent_tx.send(());
+                true
+            },
+        ));
+        tokio::select! {
+            _ = &mut pending => panic!("should wait for response or disconnect"),
+            _ = sent_rx => {}
+        }
+        assert_eq!(sdk.inner.st.lock().unwrap().pending_requests.len(), 1);
+        sdk.disconnect().await;
+        let err = pending.await.unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "got {err:?}");
+        assert!(sdk.inner.st.lock().unwrap().pending_requests.is_empty());
     }
 }
 
