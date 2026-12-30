@@ -376,7 +376,12 @@ export declare class VDONinja extends EventTarget {
     // -- Data ---------------------------------------------------------------
     sendData(data: unknown, target?: DataTarget): boolean;
     sendPing(uuid?: string): boolean;
-    request(requestType: string, data: unknown, targetUUID: string, timeout?: number): Promise<unknown>;
+    request(
+        requestType: string,
+        data: unknown,
+        targetUUID: string,
+        timeoutOrOptions?: number | { timeout?: number; signal?: AbortSignal }
+    ): Promise<unknown>;
     respond(requestId: string, data: unknown, targetUUID: string): boolean;
     onRequest(requestType: string, handler: (data: unknown, uuid: string) => unknown): void;
 

@@ -753,6 +753,9 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
             this._pendingViews = new Map();
             this._viewAttempts = new Map(); // streamID -> active per-stream view attempt token
             this._stopTokens = new Map();   // streamID -> latest stopViewing token (fences deferred cleanup)
+            this._roomJoinAttempt = null;   // active joinRoom attempt token (fences leaveRoom/supersede)
+            this._publishAttempt = null;    // active publish/announce attempt token (fences stopPublishing/supersede)
+            this._publishStopToken = 0;     // latest stopPublishing token (fences deferred bye flush)
             this._failedViewerConnections = new Map(); // Track failed connections for retry
             this._intentionalDisconnect = false; // Flag for intentional disconnections
             this._teardownPromise = null; // In-flight or most recently completed explicit teardown
@@ -1106,11 +1109,13 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
             this._pendingConnectionWaits.clear();
 
             if (this._pendingRequests) {
-                for (const pending of Object.values(this._pendingRequests)) {
-                    clearTimeout(pending.timeoutId);
+                const pendingList = Object.values(this._pendingRequests);
+                this._pendingRequests = Object.create(null);
+                for (const pending of pendingList) {
+                    if (typeof pending.cleanup === 'function') pending.cleanup();
+                    else clearTimeout(pending.timeoutId);
                     pending.reject(new Error('Disconnected before request completed'));
                 }
-                this._pendingRequests = Object.create(null);
             }
 
             // disconnect() has always represented a full local teardown. Do not
@@ -1120,6 +1125,14 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 this._connectionIntent.publishing = null;
                 if (this._connectionIntent.views) this._connectionIntent.views.clear();
             }
+            if (this._roomJoinAttempt) {
+                this._cancelRoomJoinAttempt('Connection operation cancelled by disconnect');
+            }
+            if (this._publishAttempt) {
+                this._publishAttempt.cancelled = true;
+                this._publishAttempt = null;
+            }
+            this._publishStopToken = (this._publishStopToken || 0) + 1;
             if (this._stoppedViews) this._stoppedViews.clear();
             if (this._viewAttempts) {
                 for (const attempt of this._viewAttempts.values()) {
@@ -1534,6 +1547,29 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
          * @param {string|null} options.password - Room password (null to disable hashing)
          * @returns {Promise} Resolves when room is joined
          */
+        _isCurrentRoomJoinAttempt(attempt) {
+            return !!(
+                attempt &&
+                !attempt.cancelled &&
+                attempt.generation === this._reconnectGeneration &&
+                !this._intentionalDisconnect &&
+                this._roomJoinAttempt === attempt
+            );
+        }
+
+        _cancelRoomJoinAttempt(reason = 'Room join cancelled') {
+            const prev = this._roomJoinAttempt;
+            if (!prev) return null;
+            prev.cancelled = true;
+            this._roomJoinAttempt = null;
+            if (typeof prev.cancelWait === 'function') {
+                const cancelWait = prev.cancelWait;
+                prev.cancelWait = null;
+                cancelWait(new Error(reason));
+            }
+            return prev;
+        }
+
         async joinRoom(options = {}) {
             const generation = this._reconnectGeneration;
             this._assertConnectionGeneration(generation);
@@ -1557,6 +1593,16 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 throw new Error('Room name is required');
             }
 
+            this._cancelRoomJoinAttempt('Room join superseded by a newer joinRoom() call');
+            const attempt = {
+                room,
+                generation,
+                cancelled: false,
+                sentJoin: false,
+                cancelWait: null
+            };
+            this._roomJoinAttempt = attempt;
+
             this._connectionIntent.room = {
                 room,
                 password,
@@ -1572,6 +1618,9 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
 
             await this._ensurePasswordHash();
             this._assertConnectionGeneration(generation);
+            if (!this._isCurrentRoomJoinAttempt(attempt)) {
+                throw new Error('Room join cancelled');
+            }
 
             // Hash room name if password is not explicitly false
             let hashedRoom = room;
@@ -1579,6 +1628,9 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
             if (__effectivePasswordForRoom !== null) {
                 hashedRoom = await this._hashRoom(room, __effectivePasswordForRoom);
                 this._assertConnectionGeneration(generation);
+                if (!this._isCurrentRoomJoinAttempt(attempt)) {
+                    throw new Error('Room join cancelled');
+                }
             }
 
             this._log('Joining room:', room, 'with hash:', hashedRoom);
@@ -1601,17 +1653,26 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
             }
 
             this._assertConnectionGeneration(generation);
+            if (!this._isCurrentRoomJoinAttempt(attempt)) {
+                throw new Error('Room join cancelled');
+            }
 
             // Wait for room join confirmation (listing message)
             return new Promise((resolve, reject) => {
                 const cleanup = () => {
                     clearTimeout(timeout);
                     this.removeEventListener('_roomJoined', handleListing);
-                    this._pendingConnectionWaits.delete(cancel);
+                    this._pendingConnectionWaits.delete(cancelDisconnect);
+                    if (attempt.cancelWait === cancelAttempt) attempt.cancelWait = null;
+                    if (this._roomJoinAttempt === attempt) this._roomJoinAttempt = null;
                 };
-                const cancel = () => {
+                const cancelDisconnect = () => {
                     cleanup();
                     reject(new Error('Connection operation cancelled by disconnect'));
+                };
+                const cancelAttempt = (err) => {
+                    cleanup();
+                    reject(err || new Error('Room join cancelled'));
                 };
                 const timeout = setTimeout(() => {
                     cleanup();
@@ -1620,7 +1681,11 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
 
                 const handleListing = (event) => {
                     if (generation !== this._reconnectGeneration || this._intentionalDisconnect) {
-                        cancel();
+                        cancelDisconnect();
+                        return;
+                    }
+                    if (!this._isCurrentRoomJoinAttempt(attempt)) {
+                        cancelAttempt(new Error('Room join cancelled'));
                         return;
                     }
                     cleanup();
@@ -1632,8 +1697,10 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                     resolve();
                 };
 
+                attempt.cancelWait = cancelAttempt;
+                attempt.sentJoin = true;
                 this.addEventListener('_roomJoined', handleListing);
-                this._pendingConnectionWaits.add(cancel);
+                this._pendingConnectionWaits.add(cancelDisconnect);
                 this._sendMessageWS(joinMessage);
             });
         }
@@ -1642,20 +1709,29 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
          * Leave the current room
          */
         leaveRoom() {
-            if (!this.state.room) {
+            const cancelledAttempt = this._cancelRoomJoinAttempt('Room join cancelled by leaveRoom()');
+            const hadRoomIntent = !!(this._connectionIntent && this._connectionIntent.room);
+            if (this._connectionIntent) this._connectionIntent.room = null;
+
+            const wasJoined = !!this.state.room;
+            const hadSentJoin = !!(cancelledAttempt && cancelledAttempt.sentJoin);
+            if (!wasJoined && !hadSentJoin && !hadRoomIntent) {
                 this._log('Not in a room');
                 return;
             }
 
-            // Send leave message
-            this._sendMessageWS({ leave: true });
+            if (wasJoined || hadSentJoin) {
+                // Send leave message
+                this._sendMessageWS({ leave: true });
+            }
 
             const previousRoom = this.state.room;
             this.state.room = null;
             this.state.roomJoined = false;
-            if (this._connectionIntent) this._connectionIntent.room = null;
 
-            this._emit('roomLeft', { room: previousRoom });
+            if (wasJoined) {
+                this._emit('roomLeft', { room: previousRoom });
+            }
         }
 
         // ============================================================================
@@ -1668,6 +1744,16 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
          * @param {Object} options - Publishing options
          * @returns {Promise} Resolves when publishing starts
          */
+        _isCurrentPublishAttempt(attempt) {
+            return !!(
+                attempt &&
+                !attempt.cancelled &&
+                attempt.generation === this._reconnectGeneration &&
+                !this._intentionalDisconnect &&
+                this._publishAttempt === attempt
+            );
+        }
+
         async publish(stream, options = {}) {
             const generation = this._reconnectGeneration;
             this._assertConnectionGeneration(generation);
@@ -1684,17 +1770,27 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 throw new Error('Already publishing on this connection. Disconnect and reconnect to publish a different stream.');
             }
 
-            this.localStream = stream;
-            
+            if (this._publishAttempt) {
+                this._publishAttempt.cancelled = true;
+            }
+            const attempt = { generation, cancelled: false, dataOnly: false };
+            this._publishAttempt = attempt;
+
             // Resolve desired media preferences for outgoing tracks
             const mediaPreferences = await this._extractPublisherMediaOptions(options);
             this._assertConnectionGeneration(generation);
+            if (!this._isCurrentPublishAttempt(attempt)) {
+                throw new Error('Publish operation cancelled');
+            }
             if (mediaPreferences) {
                 this._publishMediaConfig = mediaPreferences;
             }
             if (this._publishMediaConfig) {
-                await this._applyLocalMediaPreferences(this.localStream, this._publishMediaConfig);
+                await this._applyLocalMediaPreferences(stream, this._publishMediaConfig);
                 this._assertConnectionGeneration(generation);
+                if (!this._isCurrentPublishAttempt(attempt)) {
+                    throw new Error('Publish operation cancelled');
+                }
             }
 
             // Use provided streamID, fall back to pending value from constructor/property, then generate
@@ -1735,6 +1831,9 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                     password: options.password
                 });
                 this._assertConnectionGeneration(generation);
+                if (!this._isCurrentPublishAttempt(attempt)) {
+                    throw new Error('Publish operation cancelled');
+                }
             }
 
             // Generate hashed streamID
@@ -1744,12 +1843,16 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 if (__effectivePassword !== null) {
                     hashedStreamID = await this._hashStreamID(streamID, __effectivePassword);
                     this._assertConnectionGeneration(generation);
+                    if (!this._isCurrentPublishAttempt(attempt)) {
+                        throw new Error('Publish operation cancelled');
+                    }
                 }
             }
 
             this._log('Publishing with streamID:', streamID, 'as:', hashedStreamID);
 
             // Store state
+            this.localStream = stream;
             this.state.streamID = streamID;
             this.state.publishing = true;
 
@@ -1810,11 +1913,20 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
             if (!this.state.connected) {
                 throw new Error('Not connected to signaling server');
             }
+            if (this._publishAttempt) {
+                this._publishAttempt.cancelled = true;
+            }
+            const attempt = { generation, cancelled: false, dataOnly: true };
+            this._publishAttempt = attempt;
+
             // Warn on unexpected fields
             if (options.role !== undefined) {
                 console.warn('[VDONinja SDK] announce({ role }) is not used. Remove role and just call announce().');
                 this._emit('alert', { message: 'announce({ role }) is ignored. Remove role and call announce({ streamID }).' });
                 this._assertConnectionGeneration(generation);
+                if (!this._isCurrentPublishAttempt(attempt)) {
+                    throw new Error('Publish operation cancelled');
+                }
             }
 
             // Persist label if provided for downstream DC open
@@ -1854,6 +1966,9 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                     password: options.password
                 });
                 this._assertConnectionGeneration(generation);
+                if (!this._isCurrentPublishAttempt(attempt)) {
+                    throw new Error('Publish operation cancelled');
+                }
             }
 
             // Generate hashed streamID
@@ -1863,6 +1978,9 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 if (__effectivePassword !== null) {
                     hashedStreamID = await this._hashStreamID(streamID, __effectivePassword);
                     this._assertConnectionGeneration(generation);
+                    if (!this._isCurrentPublishAttempt(attempt)) {
+                        throw new Error('Publish operation cancelled');
+                    }
                 }
             }
 
@@ -1901,10 +2019,17 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
          * Stop publishing
          */
         stopPublishing() {
+            const hadPendingPublish = !!this._publishAttempt;
+            if (this._publishAttempt) {
+                this._publishAttempt.cancelled = true;
+                this._publishAttempt = null;
+            }
+
             const hadPublishingIntent = !!(this._connectionIntent && this._connectionIntent.publishing);
             if (this._connectionIntent) this._connectionIntent.publishing = null;
 
-            if (!this.state.publishing && !hadPublishingIntent) {
+            const wasPublishing = !!this.state.publishing;
+            if (!wasPublishing && !hadPublishingIntent && !hadPendingPublish) {
                 this._log('Not currently publishing');
                 return;
             }
@@ -1915,77 +2040,87 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 }
             }
 
-            // Send bye message to all viewers via data channels
+            // Snapshot exact publisher connections & localStream synchronously so an
+            // immediate replacement publish()/announce() is never clobbered by the
+            // deferred bye-flush teardown.
+            const publisherConnsToClose = [];
             const byePromises = [];
             
             for (const [uuid, connections] of this.connections) {
                 const connection = connections.publisher;
-                if (connection && connection.dataChannel && 
-                    connection.dataChannel.readyState === 'open') {
-                    try {
-                        const byeMsg = { bye: true };
-                        this._sendDataInternal(byeMsg, uuid, null, 'publisher');
-                        this._log('Sent bye message to viewer:', uuid);
-                        
-                        // Create a promise that resolves when bufferedAmount reaches 0
-                        const flushPromise = new Promise((resolve) => {
-                            const checkBuffer = () => {
-                                if (!connection.dataChannel || 
-                                    connection.dataChannel.readyState !== 'open' || 
-                                    connection.dataChannel.bufferedAmount === 0) {
-                                    resolve();
-                                } else {
-                                    setTimeout(checkBuffer, 10);
-                                }
-                            };
-                            checkBuffer();
-                        });
-                        
-                        // Add timeout to prevent hanging
-                        const timeoutPromise = new Promise((resolve) => setTimeout(resolve, 100));
-                        byePromises.push(Promise.race([flushPromise, timeoutPromise]));
-                        
-                    } catch (error) {
-                        this._log('Error sending bye message:', error);
+                if (connection) {
+                    publisherConnsToClose.push([uuid, connection]);
+                    if (connection.dataChannel && connection.dataChannel.readyState === 'open') {
+                        try {
+                            const byeMsg = { bye: true };
+                            this._sendDataInternal(byeMsg, uuid, null, 'publisher');
+                            this._log('Sent bye message to viewer:', uuid);
+                            
+                            // Create a promise that resolves when bufferedAmount reaches 0
+                            const flushPromise = new Promise((resolve) => {
+                                const checkBuffer = () => {
+                                    if (!connection.dataChannel || 
+                                        connection.dataChannel.readyState !== 'open' || 
+                                        connection.dataChannel.bufferedAmount === 0) {
+                                        resolve();
+                                    } else {
+                                        setTimeout(checkBuffer, 10);
+                                    }
+                                };
+                                checkBuffer();
+                            });
+                            
+                            // Add timeout to prevent hanging
+                            const timeoutPromise = new Promise((resolve) => setTimeout(resolve, 100));
+                            byePromises.push(Promise.race([flushPromise, timeoutPromise]));
+                            
+                        } catch (error) {
+                            this._log('Error sending bye message:', error);
+                        }
                     }
                 }
             }
 
+            this._clearAllVideoTrackMonitors();
+            const streamToStop = this.localStream;
+            this.localStream = null;
+            this.state.publishing = false;
+            this.state.streamID = null;
+
+            const stopToken = ++this._publishStopToken;
+            if (!wasPublishing && !hadPublishingIntent && publisherConnsToClose.length === 0 && !streamToStop) {
+                // Only cancelled an in-flight pre-seed attempt; nothing active to flush or stop.
+                return;
+            }
+
             // Wait for all bye messages to be sent or timeout
             Promise.all(byePromises).then(() => {
-                // Close all publisher connections
-                for (const [uuid, connections] of this.connections) {
-                    const connection = connections.publisher;
-                    if (connection) {
-                        // Stop ping monitoring
-                        this._stopPingMonitoring(connection);
-                        this._clearConnectionRecoveryTimers(connection);
-                        connection._finalized = true;
-                        
-                        if (connection.pc) {
-                            connection.pc.close();
-                        }
-                        // Remove only the publisher connection
-                        delete connections.publisher;
-                        // If no connections left for this UUID, remove the entry
-                        if (!connections.viewer && !connections.publisher) {
+                // Close only the snapshotted publisher connections (never a newer replacement)
+                for (const [uuid, connection] of publisherConnsToClose) {
+                    this._stopPingMonitoring(connection);
+                    this._clearConnectionRecoveryTimers(connection);
+                    connection._finalized = true;
+                    
+                    if (connection.pc) {
+                        connection.pc.close();
+                    }
+                    const currentEntry = this.connections.get(uuid);
+                    if (currentEntry && currentEntry.publisher === connection) {
+                        delete currentEntry.publisher;
+                        if (!currentEntry.viewer && !currentEntry.publisher) {
                             this.connections.delete(uuid);
                         }
                     }
                 }
 
-                this._clearAllVideoTrackMonitors();
-
-                // Stop local stream tracks
-                if (this.localStream) {
-                    this.localStream.getTracks().forEach(track => track.stop());
-                    this.localStream = null;
+                // Stop snapshotted local stream tracks (never a newer replacement stream)
+                if (streamToStop && typeof streamToStop.getTracks === 'function') {
+                    streamToStop.getTracks().forEach(track => track.stop());
                 }
 
-                this.state.publishing = false;
-                this.state.streamID = null;
-
-                this._emit('publishingStopped');
+                if (this._publishStopToken === stopToken && !this.state.publishing && !this._publishAttempt) {
+                    this._emit('publishingStopped');
+                }
             });
         }
 
@@ -8736,42 +8871,97 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
          * @param {string} requestType - Type of request
          * @param {*} data - Request data
          * @param {string} targetUUID - Target peer UUID
-         * @param {number} timeout - Timeout in milliseconds (default: 5000)
+         * @param {number|{timeout?: number, signal?: AbortSignal}} timeoutOrOptions - Timeout in ms (default: 5000) or options object
          * @returns {Promise<*>} Response data
          */
-        async request(requestType, data, targetUUID, timeout = 5000) {
+        async request(requestType, data, targetUUID, timeoutOrOptions = 5000) {
+            const opts = (timeoutOrOptions && typeof timeoutOrOptions === 'object') ? timeoutOrOptions : null;
+            const timeout = opts ? (opts.timeout !== undefined ? opts.timeout : 5000) : timeoutOrOptions;
+            const signal = opts ? opts.signal : null;
+
+            const makeAbortError = () => {
+                const err = new Error(`Request aborted: ${requestType}`);
+                err.name = 'AbortError';
+                return err;
+            };
+
+            if (signal && signal.aborted) {
+                throw makeAbortError();
+            }
+
             return new Promise((resolve, reject) => {
                 const requestId = this._generateUUID();
-                const timeoutId = setTimeout(() => {
-                    // Clean up listener
-                    delete this._pendingRequests[requestId];
-                    reject(new Error(`Request timeout: ${requestType}`));
-                }, timeout);
-
-                // Store pending request
                 if (!this._pendingRequests) {
                     this._pendingRequests = Object.create(null);
                 }
-                
-                this._pendingRequests[requestId] = {
-                    resolve: resolve,
-                    reject: reject,
+
+                let settled = false;
+                let timeoutId = null;
+                let onAbort = null;
+
+                const cleanup = () => {
+                    if (timeoutId !== null) {
+                        clearTimeout(timeoutId);
+                        timeoutId = null;
+                    }
+                    if (signal && onAbort && typeof signal.removeEventListener === 'function') {
+                        signal.removeEventListener('abort', onAbort);
+                        onAbort = null;
+                    }
+                    if (this._pendingRequests && this._pendingRequests[requestId] === entry) {
+                        delete this._pendingRequests[requestId];
+                    }
+                };
+
+                const settleReject = (err) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    reject(err);
+                };
+
+                const settleResolve = (val) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanup();
+                    resolve(val);
+                };
+
+                timeoutId = setTimeout(() => {
+                    settleReject(new Error(`Request timeout: ${requestType}`));
+                }, timeout);
+
+                const entry = {
+                    resolve: settleResolve,
+                    reject: settleReject,
                     timeoutId: timeoutId,
+                    cleanup: cleanup,
                     targetUUID: targetUUID
                 };
 
-                // Send request
-                const success = this.sendData({
-                    type: 'request',
-                    requestType: requestType,
-                    requestId: requestId,
-                    data: data
-                }, targetUUID);
+                if (signal && typeof signal.addEventListener === 'function') {
+                    onAbort = () => settleReject(makeAbortError());
+                    signal.addEventListener('abort', onAbort, { once: true });
+                }
+
+                this._pendingRequests[requestId] = entry;
+
+                // Send request (catch synchronous throws so timer/pending entry never leak)
+                let success = false;
+                try {
+                    success = this.sendData({
+                        type: 'request',
+                        requestType: requestType,
+                        requestId: requestId,
+                        data: data
+                    }, targetUUID);
+                } catch (err) {
+                    settleReject(err);
+                    return;
+                }
 
                 if (!success) {
-                    clearTimeout(timeoutId);
-                    delete this._pendingRequests[requestId];
-                    reject(new Error('Failed to send request'));
+                    settleReject(new Error('Failed to send request'));
                 }
             });
         }
@@ -8889,15 +9079,17 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 if (this._pendingRequests && Object.prototype.hasOwnProperty.call(this._pendingRequests, data.requestId)) {
                     const pending = this._pendingRequests[data.requestId];
                     if (pending.targetUUID && pending.targetUUID !== uuid) return;
-                    clearTimeout(pending.timeoutId);
+                    if (typeof pending.cleanup === 'function') pending.cleanup();
+                    else {
+                        clearTimeout(pending.timeoutId);
+                        delete this._pendingRequests[data.requestId];
+                    }
                     
                     if (data.data && data.data.error) {
                         pending.reject(new Error(data.data.error));
                     } else {
                         pending.resolve(data.data);
                     }
-                    
-                    delete this._pendingRequests[data.requestId];
                 }
                 return;
             }

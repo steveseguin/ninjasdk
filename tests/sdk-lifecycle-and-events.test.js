@@ -541,4 +541,220 @@ for (const [bundleName, SDK] of TARGETS) {
 
         clock.runAllTimers();
     });
+
+    // =========================================================================
+    // Wave DS: joinRoom/leaveRoom fencing, publish/announce/stopPublishing
+    //          fencing + stale teardown isolation, and RPC request cleanup/abort
+    // =========================================================================
+    test(`[${bundleName}] joinRoom/leaveRoom: leaveRoom during pending room hash or wait cancels join without sending joinroom`, async (t) => {
+        const clock = fakeTimers(t);
+        const { sdk, sent } = makeConnectedSdk(SDK, { password: 'secret' });
+        const hashA = deferred();
+        const hashB = deferred();
+        const hashes = [hashA, hashB];
+        sdk._ensurePasswordHash = async () => 'pw-hash';
+        sdk._hashRoom = () => hashes.shift().promise;
+
+        const joinedEvents = [];
+        sdk.on('roomJoined', (e) => joinedEvents.push(e.detail));
+
+        // 1. leaveRoom() while hash A is still unresolved -> must NOT send joinroom or set roomJoined
+        const joinA = sdk.joinRoom({ room: 'roomA', password: 'secret' });
+        await flush();
+        sdk.leaveRoom();
+        hashA.resolve('hashed-room-A');
+        await assert.rejects(joinA, /cancelled/i);
+
+        assert.equal(sent.filter((m) => m.request === 'joinroom').length, 0);
+        assert.equal(sdk.state.roomJoined, false);
+        assert.equal(sdk.state.room, null);
+        assert.equal(sdk._connectionIntent.room, null);
+        assert.equal(joinedEvents.length, 0);
+
+        // 2. Superseded joinRoom: start roomA2, leave, start roomB, resolve B then A2 -> only B joins
+        const hashA2 = deferred();
+        const hashB2 = deferred();
+        const hashes2 = [hashA2, hashB2];
+        sdk._hashRoom = () => hashes2.shift().promise;
+
+        const pA2 = sdk.joinRoom({ room: 'roomA2', password: 'secret' });
+        await flush();
+        sdk.leaveRoom();
+        const pB2 = sdk.joinRoom({ room: 'roomB2', password: 'secret' });
+        await flush();
+        hashB2.resolve('hashed-room-B2');
+        await flush();
+        sdk.dispatchEvent(new CustomEvent('_roomJoined', { detail: {} }));
+        await pB2;
+
+        hashA2.resolve('hashed-room-A2');
+        await assert.rejects(pA2, /cancelled/i);
+
+        const joinMsgs = sent.filter((m) => m.request === 'joinroom');
+        assert.equal(joinMsgs.length, 1);
+        assert.equal(joinMsgs[0].roomid, 'hashed-room-B2');
+        assert.equal(sdk.state.room, 'roomB2');
+        assert.equal(sdk.state.roomJoined, true);
+
+        // 3. leaveRoom() while waiting on _roomJoined confirmation cancels wait and sends { leave: true }
+        sdk.leaveRoom();
+        const hashC = deferred();
+        sdk._hashRoom = () => hashC.promise;
+        const pC = sdk.joinRoom({ room: 'roomC', password: 'secret' });
+        await flush();
+        hashC.resolve('hashed-room-C');
+        await flush();
+        sdk.leaveRoom();
+        await assert.rejects(pC, /cancelled/i);
+        assert.equal(sdk.state.roomJoined, false);
+        assert.equal(sent.filter((m) => m.leave === true).length, 2);
+
+        clock.runAllTimers();
+    });
+
+    test(`[${bundleName}] publish/announce/stopPublishing: stopPublishing fences pending hash and stale bye flush never wipes replacement`, async (t) => {
+        const clock = fakeTimers(t);
+        const { sdk, sent } = makeConnectedSdk(SDK, { password: 'secret' });
+        const hashA = deferred();
+        sdk._hashStreamID = () => hashA.promise;
+
+        const pubEvents = [];
+        const stopEvents = [];
+        sdk.on('publishing', (e) => pubEvents.push(e.detail));
+        sdk.on('publishingStopped', () => stopEvents.push(true));
+
+        // 1. stopPublishing() while announce() is awaiting _hashStreamID -> must NOT send seed or mark publishing
+        const annA = sdk.announce({ streamID: 'streamA' });
+        await flush();
+        sdk.stopPublishing();
+        hashA.resolve('hashed-A');
+        await assert.rejects(annA, /cancelled/i);
+
+        assert.equal(sent.filter((m) => m.request === 'seed').length, 0);
+        assert.equal(sdk.state.publishing, false);
+        assert.equal(sdk.state.streamID, null);
+        assert.equal(sdk._connectionIntent.publishing, null);
+        assert.equal(pubEvents.length, 0);
+
+        // 2. Out-of-order supersede: announce A2, stop, announce B, resolve B then A2 -> only B seeds
+        const hashA2 = deferred();
+        const hashB = deferred();
+        const hashes = [hashA2, hashB];
+        sdk._hashStreamID = () => hashes.shift().promise;
+
+        const pA2 = sdk.announce({ streamID: 'streamA2' });
+        await flush();
+        sdk.stopPublishing();
+        const pB = sdk.announce({ streamID: 'streamB' });
+        await flush();
+        hashB.resolve('hashed-B');
+        const idB = await pB;
+        assert.equal(idB, 'streamB');
+        hashA2.resolve('hashed-A2');
+        await assert.rejects(pA2, /cancelled/i);
+
+        const seeds = sent.filter((m) => m.request === 'seed');
+        assert.equal(seeds.length, 1);
+        assert.equal(seeds[0].streamID, 'hashed-B');
+        assert.equal(sdk.state.publishing, true);
+        assert.equal(sdk.state.streamID, 'streamB');
+
+        // 3. Deferred stopPublishing() bye flush must NOT close a replacement publisher or wipe new state!
+        let oldClosed = false;
+        let newClosed = false;
+        const oldPub = {
+            type: 'publisher',
+            dataChannel: { readyState: 'open', bufferedAmount: 64, send() {} },
+            pc: { close() { oldClosed = true; } },
+        };
+        sdk.connections.set('viewer1', { publisher: oldPub });
+
+        sdk.stopPublishing();
+        // Synchronously cleared before bye flush finishes so immediate replacement works cleanly
+        assert.equal(sdk.state.publishing, false);
+        assert.equal(sdk.state.streamID, null);
+
+        // Immediately start a replacement publisher on the same peer UUID before bye flush completes
+        const hashC = deferred();
+        sdk._hashStreamID = () => hashC.promise;
+        const pC = sdk.announce({ streamID: 'streamC' });
+        await flush();
+        hashC.resolve('hashed-C');
+        await pC;
+        const newPub = {
+            type: 'publisher',
+            dataChannel: { readyState: 'open', bufferedAmount: 0, send() {} },
+            pc: { close() { newClosed = true; } },
+        };
+        sdk.connections.set('viewer1', { publisher: newPub });
+
+        // Drain the old stopPublishing()'s 100ms bye-flush timer
+        clock.runAllTimers();
+        await flush();
+
+        assert.equal(oldClosed, true, 'old publisher pc must be closed');
+        assert.equal(newClosed, false, 'replacement publisher pc must NEVER be closed by stale stopPublishing');
+        assert.equal(sdk.connections.get('viewer1')?.publisher, newPub);
+        assert.equal(sdk.state.publishing, true);
+        assert.equal(sdk.state.streamID, 'streamC');
+        assert.equal(stopEvents.length, 0, 'stale bye flush must not emit publishingStopped after replacement started');
+    });
+
+    test(`[${bundleName}] request(): sendData throw cleanup, AbortSignal cancellation, and re-entrant deletion`, async (t) => {
+        const clock = fakeTimers(t);
+        const { sdk } = makeConnectedSdk(SDK);
+
+        // 1. Synchronous throw inside sendData() must clear timer and remove _pendingRequests entry!
+        sdk.sendData = () => {
+            throw new TypeError('Converting circular structure to JSON');
+        };
+        await assert.rejects(
+            sdk.request('ping', { a: 1 }, 'peer1', 5000),
+            /circular/i
+        );
+        assert.equal(Object.keys(sdk._pendingRequests || {}).length, 0, 'no leaked pending request after sendData throw');
+        assert.equal(clock.timers.size, 0, 'no leaked timeout timer after sendData throw');
+
+        // 2. AbortSignal cancellation cleans up immediately and ignores late responses
+        const sentPayloads = [];
+        sdk.sendData = (payload, targetUUID) => {
+            sentPayloads.push({ payload, targetUUID });
+            return true;
+        };
+
+        // 2a. Pre-aborted signal rejects without sending or inserting pending entry
+        const preAc = new AbortController();
+        preAc.abort();
+        await assert.rejects(
+            sdk.request('ping', {}, 'peer1', { timeout: 5000, signal: preAc.signal }),
+            (err) => err && err.name === 'AbortError'
+        );
+        assert.equal(sentPayloads.length, 0);
+        assert.equal(Object.keys(sdk._pendingRequests || {}).length, 0);
+        assert.equal(clock.timers.size, 0);
+
+        // 2b. Abort while awaiting response cleans up timer + pending map and ignores late reply
+        const ac = new AbortController();
+        const reqP = sdk.request('slowOp', { n: 1 }, 'peer1', { timeout: 5000, signal: ac.signal });
+        assert.equal(Object.keys(sdk._pendingRequests).length, 1);
+        assert.equal(clock.timers.size, 1);
+        const abortedId = sentPayloads[0].payload.requestId;
+
+        ac.abort();
+        await assert.rejects(reqP, (err) => err && err.name === 'AbortError');
+        assert.equal(Object.keys(sdk._pendingRequests).length, 0);
+        assert.equal(clock.timers.size, 0);
+
+        // Late response for aborted request is cleanly ignored
+        sdk._handleDataChannelMessage({ type: 'response', requestId: abortedId, data: { ok: true } }, 'peer1');
+        assert.equal(Object.keys(sdk._pendingRequests).length, 0);
+
+        // 3. Normal response deletes pending entry cleanly (zero leaked timers or entries)
+        const okP = sdk.request('fastOp', { x: 2 }, 'peer1', 5000);
+        const okId = sentPayloads[1].payload.requestId;
+        sdk._handleDataChannelMessage({ type: 'response', requestId: okId, data: { sum: 42 } }, 'peer1');
+        assert.deepEqual(await okP, { sum: 42 });
+        assert.equal(Object.keys(sdk._pendingRequests).length, 0);
+        assert.equal(clock.timers.size, 0);
+    });
 }
