@@ -6,6 +6,9 @@
 //
 // Create the platform folders once with `flutter create .` inside example/,
 // add camera/microphone permissions, then `flutter run`.
+// Keep the example compatible with Flutter versions before material_ui.
+// Remove this exception when the example's minimum Flutter version changes.
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:vdoninja/vdoninja.dart';
