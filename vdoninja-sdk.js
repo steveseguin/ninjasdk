@@ -662,11 +662,76 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
             
             // Convenience event aliases for common patterns (Node-style)
             // sdk.on('event', handler), sdk.off('event', handler), sdk.once('event', handler)
-            this.on = (evt, handler) => { try { this.addEventListener(evt, handler); } catch (e) {} return this; };
-            this.off = (evt, handler) => { try { this.removeEventListener(evt, handler); } catch (e) {} return this; };
+            // Tracks per-(event, handler) registrations so off() cancels once() wrappers cleanly
+            // (LIFO for repeated/mixed registrations) while preserving direct EventTarget listeners.
+            this._eventAliasListeners = new Map();
+            const getAliasStack = (evt, handler, create = false) => {
+                let byHandler = this._eventAliasListeners.get(evt);
+                if (!byHandler) {
+                    if (!create) return null;
+                    byHandler = new Map();
+                    this._eventAliasListeners.set(evt, byHandler);
+                }
+                let stack = byHandler.get(handler);
+                if (!stack) {
+                    if (!create) return null;
+                    stack = [];
+                    byHandler.set(handler, stack);
+                }
+                return stack;
+            };
+            const pruneAliasEntry = (evt, handler) => {
+                const byHandler = this._eventAliasListeners.get(evt);
+                if (!byHandler) return;
+                const stack = byHandler.get(handler);
+                if (stack && stack.length === 0) byHandler.delete(handler);
+                if (byHandler.size === 0) this._eventAliasListeners.delete(evt);
+            };
+            this.on = (evt, handler) => {
+                try {
+                    this.addEventListener(evt, handler);
+                    if (typeof handler === 'function') {
+                        const stack = getAliasStack(evt, handler, true);
+                        // EventTarget deduplicates identical direct listeners, so record 'on' at most once.
+                        if (!stack.some((entry) => entry.kind === 'on')) {
+                            stack.push({ kind: 'on', listener: handler });
+                        }
+                    }
+                } catch (e) {}
+                return this;
+            };
+            this.off = (evt, handler) => {
+                try {
+                    const stack = typeof handler === 'function' ? getAliasStack(evt, handler, false) : null;
+                    if (stack && stack.length > 0) {
+                        const entry = stack.pop();
+                        pruneAliasEntry(evt, handler);
+                        this.removeEventListener(evt, entry.listener);
+                    } else {
+                        this.removeEventListener(evt, handler);
+                    }
+                } catch (e) {}
+                return this;
+            };
             this.once = (evt, handler) => {
                 try {
-                    const wrap = (e) => { this.removeEventListener(evt, wrap); handler(e); };
+                    if (typeof handler !== 'function') {
+                        this.addEventListener(evt, handler);
+                        return this;
+                    }
+                    const entry = { kind: 'once', listener: null };
+                    const wrap = (e) => {
+                        try { this.removeEventListener(evt, wrap); } catch (err) {}
+                        const stack = getAliasStack(evt, handler, false);
+                        if (stack) {
+                            const idx = stack.indexOf(entry);
+                            if (idx !== -1) stack.splice(idx, 1);
+                            pruneAliasEntry(evt, handler);
+                        }
+                        handler(e);
+                    };
+                    entry.listener = wrap;
+                    getAliasStack(evt, handler, true).push(entry);
                     this.addEventListener(evt, wrap);
                 } catch (e) {}
                 return this;
@@ -686,6 +751,8 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
             this.signaling = null;
             this.connections = new Map(); // UUID -> { viewer: connection, publisher: connection }
             this._pendingViews = new Map();
+            this._viewAttempts = new Map(); // streamID -> active per-stream view attempt token
+            this._stopTokens = new Map();   // streamID -> latest stopViewing token (fences deferred cleanup)
             this._failedViewerConnections = new Map(); // Track failed connections for retry
             this._intentionalDisconnect = false; // Flag for intentional disconnections
             this._teardownPromise = null; // In-flight or most recently completed explicit teardown
@@ -1054,6 +1121,18 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 if (this._connectionIntent.views) this._connectionIntent.views.clear();
             }
             if (this._stoppedViews) this._stoppedViews.clear();
+            if (this._viewAttempts) {
+                for (const attempt of this._viewAttempts.values()) {
+                    attempt.cancelled = true;
+                    if (typeof attempt.cancelWait === 'function') {
+                        const cancelWait = attempt.cancelWait;
+                        attempt.cancelWait = null;
+                        cancelWait(new Error('Connection operation cancelled by disconnect'));
+                    }
+                }
+                this._viewAttempts.clear();
+            }
+            if (this._stopTokens) this._stopTokens.clear();
             if (this._signalingQueue) this._signalingQueue.length = 0;
             if (this._pendingIceCandidates) this._pendingIceCandidates.clear();
             if (this._pendingViews) this._pendingViews.clear();
@@ -1928,6 +2007,31 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
          *        VDO.Ninja, where it requires the &resources URL flag.
          * @returns {Promise<RTCPeerConnection>} The peer connection
          */
+        _isCurrentViewAttempt(streamID, attempt) {
+            return !!(
+                attempt &&
+                !attempt.cancelled &&
+                attempt.generation === this._reconnectGeneration &&
+                !this._intentionalDisconnect &&
+                this._viewAttempts &&
+                this._viewAttempts.get(streamID) === attempt
+            );
+        }
+
+        _invalidateViewAttempt(streamID, reason) {
+            if (!this._viewAttempts) return null;
+            const prev = this._viewAttempts.get(streamID);
+            if (!prev) return null;
+            prev.cancelled = true;
+            this._viewAttempts.delete(streamID);
+            if (typeof prev.cancelWait === 'function') {
+                const cancelWait = prev.cancelWait;
+                prev.cancelWait = null;
+                cancelWait(reason);
+            }
+            return prev;
+        }
+
         async view(streamID, options = {}) {
             const generation = this._reconnectGeneration;
             this._assertConnectionGeneration(generation);
@@ -1942,6 +2046,23 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
             if (options.label) {
                 options.label = this._sanitizeLabel(options.label);
             }
+
+            if (!this._viewAttempts) this._viewAttempts = new Map();
+            if (!this._stopTokens) this._stopTokens = new Map();
+            // Supersede any in-flight view attempt / retry / pending stop token for this stream synchronously.
+            this._invalidateViewAttempt(streamID, new Error(`View operation for ${streamID} was superseded`));
+            this._stopTokens.delete(streamID);
+            if (this._viewRetryTimers && this._viewRetryTimers.has(streamID)) {
+                clearTimeout(this._viewRetryTimers.get(streamID));
+                this._viewRetryTimers.delete(streamID);
+            }
+            const attempt = {
+                streamID,
+                generation,
+                cancelled: false,
+                cancelWait: null
+            };
+            this._viewAttempts.set(streamID, attempt);
 
             this._log('View request for:', streamID, 'with options:', options);
             
@@ -1966,6 +2087,9 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                         this._assertConnectionGeneration(generation);
                     }
                 }
+                if (!this._isCurrentViewAttempt(streamID, attempt)) {
+                    throw new Error(`View operation for ${streamID} was cancelled`);
+                }
                 
                 // Normalize legacy dataOnly into audio/video flags for pending view
                 const normalizedOptions = (() => {
@@ -1984,7 +2108,8 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 this._pendingViews.set(streamID, {
                     options: normalizedOptions,
                     timestamp: Date.now(),
-                    hashedStreamID: hashedStreamID  // Store the hashed version for comparison
+                    hashedStreamID: hashedStreamID,  // Store the hashed version for comparison
+                    attempt: attempt
                 });
                 
                 // Store view options for potential reconnection
@@ -2009,26 +2134,51 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 // The connection will be created when we receive the offer
                 // For now, return a promise that resolves when connection is ready
                 return new Promise((resolve, reject) => {
+                    let settled = false;
                     const cleanup = () => {
                         clearInterval(checkConnection);
                         clearTimeout(timeout);
-                        this._pendingConnectionWaits.delete(cancel);
+                        this._pendingConnectionWaits.delete(cancelDisconnect);
+                        if (attempt.cancelWait === cancelAttempt) {
+                            attempt.cancelWait = null;
+                        }
                     };
-                    const cancel = () => {
+                    const rejectOnce = (err) => {
+                        if (settled) return;
+                        settled = true;
                         cleanup();
-                        reject(new Error('Connection operation cancelled by disconnect'));
+                        if (this._pendingViews.get(streamID)?.attempt === attempt) {
+                            this._pendingViews.delete(streamID);
+                        }
+                        reject(err);
                     };
+                    const cancelDisconnect = () => {
+                        rejectOnce(new Error('Connection operation cancelled by disconnect'));
+                    };
+                    const cancelAttempt = (reason) => {
+                        rejectOnce(reason || new Error(`View operation for ${streamID} was cancelled`));
+                    };
+                    attempt.cancelWait = cancelAttempt;
+
                     const checkConnection = setInterval(() => {
                         if (generation !== this._reconnectGeneration || this._intentionalDisconnect) {
-                            cancel();
+                            cancelDisconnect();
+                            return;
+                        }
+                        if (!this._isCurrentViewAttempt(streamID, attempt)) {
+                            cancelAttempt(new Error(`View operation for ${streamID} was cancelled`));
                             return;
                         }
                         // Look for a connection with this streamID
                         for (const [uuid, connections] of this.connections) {
                             const conn = connections.viewer;
                             if (conn && conn.streamID === streamID && conn.pc) {
+                                if (settled) return;
+                                settled = true;
                                 cleanup();
-                                this._pendingViews.delete(streamID);
+                                if (this._pendingViews.get(streamID)?.attempt === attempt) {
+                                    this._pendingViews.delete(streamID);
+                                }
                                 resolve(conn.pc);
                                 return;
                             }
@@ -2037,21 +2187,32 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
 
                     const timeout = setTimeout(() => {
                         if (generation !== this._reconnectGeneration || this._intentionalDisconnect) {
-                            cancel();
+                            cancelDisconnect();
                             return;
                         }
+                        if (!this._isCurrentViewAttempt(streamID, attempt)) {
+                            cancelAttempt(new Error(`View operation for ${streamID} was cancelled`));
+                            return;
+                        }
+                        if (settled) return;
+                        settled = true;
                         cleanup();
                         // Don't reject - instead set up retry mechanism
                         this._log(`Stream ${streamID} not available yet, will retry in 15 minutes`);
-                        this._setupViewRetry(streamID, options);
+                        this._setupViewRetry(streamID, options, this._viewRetryInterval, attempt);
                         resolve(null); // Resolve without error - we're still waiting
                     }, 15000);
-                    this._pendingConnectionWaits.add(cancel);
+                    this._pendingConnectionWaits.add(cancelDisconnect);
                 });
 
             } catch (error) {
                 this._log('Error in view:', error.message);
-                if (generation === this._reconnectGeneration) this._pendingViews.delete(streamID);
+                if (this._pendingViews.get(streamID)?.attempt === attempt) {
+                    this._pendingViews.delete(streamID);
+                }
+                if (this._viewAttempts.get(streamID) === attempt) {
+                    this._viewAttempts.delete(streamID);
+                }
                 throw error;
             }
         }
@@ -2062,9 +2223,11 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
          * @param {string} streamID - The stream ID to retry
          * @param {Object} options - View options
          */
-        _setupViewRetry(streamID, options, delay = this._viewRetryInterval) {
+        _setupViewRetry(streamID, options, delay = this._viewRetryInterval, attempt = null) {
             if (this._intentionalDisconnect || this._stoppedViews.has(streamID)) return;
             const generation = this._reconnectGeneration;
+            const expectedAttempt = attempt || (this._viewAttempts ? this._viewAttempts.get(streamID) : null);
+            if (expectedAttempt && !this._isCurrentViewAttempt(streamID, expectedAttempt)) return;
             // Clear any existing retry timer for this stream
             if (this._viewRetryTimers.has(streamID)) {
                 clearTimeout(this._viewRetryTimers.get(streamID));
@@ -2072,10 +2235,13 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
             
             // Set up new retry timer
             const retryTimer = setTimeout(() => {
+                if (this._viewRetryTimers.get(streamID) === retryTimer) {
+                    this._viewRetryTimers.delete(streamID);
+                }
                 if (generation !== this._reconnectGeneration || this._intentionalDisconnect ||
                     this._stoppedViews.has(streamID)) return;
+                if (expectedAttempt && !this._isCurrentViewAttempt(streamID, expectedAttempt)) return;
                 this._log(`Retrying view for stream: ${streamID}`);
-                this._viewRetryTimers.delete(streamID);
                 
                 // Only retry if we're still connected and haven't manually stopped viewing
                 if (this.state.connected && !this._intentionalDisconnect) {
@@ -2094,6 +2260,13 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
          */
         stopViewing(streamID) {
             streamID = this._sanitizeStreamID(streamID);
+            if (!this._stopTokens) this._stopTokens = new Map();
+            const stopToken = {};
+            this._stopTokens.set(streamID, stopToken);
+
+            // Synchronously invalidate any in-flight view attempt (hashing, waiting, or retrying).
+            this._invalidateViewAttempt(streamID, new Error(`Viewing stopped for ${streamID}`));
+
             if (this._connectionIntent && this._connectionIntent.views) {
                 this._connectionIntent.views.delete(streamID);
             }
@@ -2115,12 +2288,20 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 this._failedViewerConnections.delete(streamID);
             }
             
-            // Send bye message to publishers we're viewing
+            // Capture the exact viewer connections belonging to this stopped attempt before awaiting bye flush
+            // so a newer replacement viewer created while bye is flushing can never be closed by deferred cleanup.
+            const capturedViewers = [];
+            for (const [uuid, connections] of this.connections) {
+                const viewerConnection = connections.viewer;
+                if (viewerConnection && viewerConnection.streamID === streamID) {
+                    capturedViewers.push({ uuid, connection: viewerConnection });
+                }
+            }
+
+            // Send bye message to captured publishers we're viewing
             const byePromises = [];
             
-            const viewerConnections = this._getConnections({ streamID, type: 'viewer' });
-            
-            for (const connection of viewerConnections) {
+            for (const { connection } of capturedViewers) {
                 if (connection.dataChannel && connection.dataChannel.readyState === 'open') {
                     try {
                         const byeMsg = { bye: true };
@@ -2153,25 +2334,29 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
 
             // Wait for all bye messages to be sent or timeout
             Promise.all(byePromises).then(() => {
-                // Close and remove viewer connections for this stream
-                for (const [uuid, connections] of this.connections) {
-                    const viewerConnection = connections.viewer;
-                    if (viewerConnection && viewerConnection.streamID === streamID) {
-                        this._clearConnectionRecoveryTimers(viewerConnection);
-                        viewerConnection._finalized = true;
-                        if (viewerConnection.pc) {
-                            viewerConnection.pc.close();
-                        }
-                        delete connections.viewer;
+                // Close and remove ONLY the captured viewer connections from this stop attempt
+                for (const { uuid, connection: viewerConnection } of capturedViewers) {
+                    this._clearConnectionRecoveryTimers(viewerConnection);
+                    viewerConnection._finalized = true;
+                    if (viewerConnection.pc) {
+                        try { viewerConnection.pc.close(); } catch (e) {}
+                    }
+                    const current = this.connections.get(uuid);
+                    if (current && current.viewer === viewerConnection) {
+                        delete current.viewer;
                         
                         // If no connections left for this UUID, remove the entry
-                        if (!connections.viewer && !connections.publisher) {
+                        if (!current.viewer && !current.publisher) {
                             this.connections.delete(uuid);
                         }
                     }
                 }
 
-                this._emit('viewingStopped', { streamID });
+                // Do not emit a stale viewingStopped event if the stream was restarted while bye flushed.
+                if (this._stopTokens && this._stopTokens.get(streamID) === stopToken &&
+                    (!this._stoppedViews || this._stoppedViews.has(streamID))) {
+                    this._emit('viewingStopped', { streamID });
+                }
             });
         }
 
@@ -3572,7 +3757,8 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 chunks: [],
                 received: 0,
                 details: null,
-                started: false
+                started: false,
+                settled: false
             };
 
             transfer.promise = new Promise((resolve, reject) => {
@@ -3581,8 +3767,11 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
             });
 
             transfer.startTimer = setTimeout(() => {
-                if (!transfer.started) {
-                    this._inboundTransfers.delete(key);
+                if (!transfer.started && !transfer.settled) {
+                    if (this._inboundTransfers.get(key) === transfer) {
+                        this._inboundTransfers.delete(key);
+                    }
+                    transfer.settled = true;
                     transfer.reject(new Error(`Peer ${uuid} did not start transfer of ${fileId}`));
                 }
             }, startTimeout);
@@ -3597,7 +3786,10 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 this._log(`Requested file ${fileId} from ${uuid}`);
             } catch (e) {
                 clearTimeout(transfer.startTimer);
-                this._inboundTransfers.delete(key);
+                if (this._inboundTransfers.get(key) === transfer) {
+                    this._inboundTransfers.delete(key);
+                }
+                transfer.settled = true;
                 transfer.reject(e);
             }
 
@@ -3908,27 +4100,76 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
 
             // The channel label is the file ID, unless the host had to rename it to avoid
             // colliding with 'sendChannel'. The header's id is authoritative.
-            let transfer = this._inboundTransfers.get(`${connection.uuid}:${label}`) || null;
+            const initial = this._inboundTransfers.get(`${connection.uuid}:${label}`) || null;
+            let transfer = (initial && !initial.settled && !initial.started && !initial.ownerChannel) ? initial : null;
             let key = transfer ? `${connection.uuid}:${label}` : null;
+            if (transfer) {
+                transfer.ownerChannel = channel;
+            }
             let details = null;
+            let retired = false;
+
+            const ownsTransfer = () => !!(
+                transfer &&
+                !transfer.settled &&
+                transfer.ownerChannel === channel &&
+                key &&
+                this._inboundTransfers &&
+                this._inboundTransfers.get(key) === transfer
+            );
+
+            const deleteOwnedTransfer = (targetTransfer, targetKey) => {
+                if (targetTransfer && targetKey && this._inboundTransfers &&
+                    this._inboundTransfers.get(targetKey) === targetTransfer) {
+                    this._inboundTransfers.delete(targetKey);
+                }
+            };
+
+            const retireChannel = (closeChannel = false) => {
+                retired = true;
+                transfer = null;
+                key = null;
+                if (closeChannel) {
+                    try { channel.close(); } catch (e) { /* already closing */ }
+                }
+            };
 
             const fail = (error) => {
+                if (retired) return;
+                if (transfer && !ownsTransfer()) {
+                    // Captured transfer already timed out or was superseded; retire without touching replacement.
+                    retireChannel(false);
+                    return;
+                }
+                const activeTransfer = transfer;
+                const activeKey = key;
+                const activeDetails = details;
+                retireChannel(false);
+                if (activeTransfer) {
+                    clearTimeout(activeTransfer.startTimer);
+                    deleteOwnedTransfer(activeTransfer, activeKey);
+                    activeTransfer.settled = true;
+                }
                 this._emit('fileTransferError', {
                     uuid: connection.uuid,
                     streamID: connection.streamID,
-                    id: details ? details.id : label,
+                    id: activeDetails ? activeDetails.id : label,
                     direction: 'inbound',
                     error: error
                 });
-                if (transfer) {
-                    clearTimeout(transfer.startTimer);
-                    if (key) this._inboundTransfers.delete(key);
-                    transfer.reject(error);
-                    transfer = null;
+                if (activeTransfer) {
+                    activeTransfer.reject(error);
                 }
             };
 
             channel.onmessage = (event) => {
+                if (retired) return;
+                if (transfer && !ownsTransfer()) {
+                    // Stale channel belonging to an expired/superseded transfer: retire permanently and ignore.
+                    retireChannel(true);
+                    return;
+                }
+
                 // Header first: a JSON frame announcing the transfer.
                 if (!details) {
                     if (typeof event.data !== 'string') {
@@ -3952,8 +4193,17 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                     // Re-key against the authoritative id if the label was renamed.
                     if (!transfer) {
                         const byId = `${connection.uuid}:${details.id}`;
-                        transfer = this._inboundTransfers.get(byId) || null;
-                        if (transfer) key = byId;
+                        const candidate = this._inboundTransfers.get(byId) || null;
+                        if (candidate && !candidate.settled) {
+                            if (candidate.started || (candidate.ownerChannel && candidate.ownerChannel !== channel)) {
+                                // Duplicate/stale channel targeting an already-claimed transfer: retire cleanly.
+                                retireChannel(true);
+                                return;
+                            }
+                            transfer = candidate;
+                            transfer.ownerChannel = channel;
+                            key = byId;
+                        }
                     }
                     if (transfer) {
                         transfer.started = true;
@@ -3975,19 +4225,24 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
 
                 // Terminators
                 if (event.data === VDON_FILE_EOF_COMPLETE) {
-                    this._completeInboundTransfer(connection, transfer, details, key);
-                    transfer = null;
+                    const activeTransfer = transfer;
+                    const activeKey = key;
+                    const activeDetails = details;
+                    retireChannel(false);
+                    this._completeInboundTransfer(connection, activeTransfer, activeDetails, activeKey);
                     try { channel.close(); } catch (e) { /* already closing */ }
                     return;
                 }
                 if (event.data === VDON_FILE_EOF_CANCELLED) {
+                    const activeDetails = details;
+                    const bytesReceived = transfer ? transfer.received : 0;
                     this._emit('fileTransferCancelled', {
                         uuid: connection.uuid,
                         streamID: connection.streamID,
-                        id: details.id,
-                        name: details.filename,
+                        id: activeDetails.id,
+                        name: activeDetails.filename,
                         direction: 'inbound',
-                        bytesReceived: transfer ? transfer.received : 0
+                        bytesReceived: bytesReceived
                     });
                     fail(new Error('Transfer cancelled by remote peer'));
                     try { channel.close(); } catch (e) { /* already closing */ }
@@ -4032,12 +4287,17 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
             };
 
             channel.onerror = (error) => {
+                if (retired) return;
                 this._log(`File receive channel error on "${label}":`, error);
             };
 
             channel.onclose = () => {
+                if (retired) return;
                 if (transfer) {
                     fail(new Error('Transfer channel closed before completion'));
+                } else {
+                    // Permanently retire closed channel so queued post-close callbacks cannot rebind a replacement.
+                    retireChannel(false);
                 }
             };
         }
@@ -4055,6 +4315,12 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                     `Incomplete transfer of "${details.filename}": received ${transfer.received} of ${details.size} bytes`
                 );
                 this._log(error.message);
+                clearTimeout(transfer.startTimer);
+                transfer.settled = true;
+                if (key && this._inboundTransfers && this._inboundTransfers.get(key) === transfer) {
+                    this._inboundTransfers.delete(key);
+                }
+                transfer.chunks = [];
                 this._emit('fileTransferError', {
                     uuid: connection.uuid,
                     streamID: connection.streamID,
@@ -4065,9 +4331,6 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                     size: details.size,
                     error: error
                 });
-                clearTimeout(transfer.startTimer);
-                if (key && this._inboundTransfers) this._inboundTransfers.delete(key);
-                transfer.chunks = [];
                 transfer.reject(error);
                 return;
             }
@@ -4095,11 +4358,17 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 transfer.chunks = [];
             }
 
+            if (transfer) {
+                clearTimeout(transfer.startTimer);
+                transfer.settled = true;
+                if (key && this._inboundTransfers && this._inboundTransfers.get(key) === transfer) {
+                    this._inboundTransfers.delete(key);
+                }
+            }
+
             this._emit('fileTransferComplete', Object.assign({ direction: 'inbound' }, result));
 
             if (transfer) {
-                clearTimeout(transfer.startTimer);
-                if (key && this._inboundTransfers) this._inboundTransfers.delete(key);
                 transfer.resolve(result);
             }
         }

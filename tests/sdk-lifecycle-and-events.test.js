@@ -1,0 +1,544 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+
+if (!global.CustomEvent) {
+    global.CustomEvent = class extends Event {
+        constructor(type, options) {
+            super(type);
+            this.detail = options?.detail;
+        }
+    };
+}
+if (!global.WebSocket) {
+    global.WebSocket = { OPEN: 1, CONNECTING: 0, CLOSING: 2, CLOSED: 3 };
+}
+
+const TARGETS = [
+    ['source', require('../vdoninja-sdk.js')],
+    ['minified', require('../vdoninja-sdk.min.js')],
+];
+
+function deferred() {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+    });
+    return { promise, resolve, reject };
+}
+
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+function fakeTimers(t) {
+    const timers = new Map();
+    const intervals = new Map();
+    t.mock.method(global, 'setTimeout', (callback, delay) => {
+        const id = { delay, unref() {} };
+        timers.set(id, callback);
+        return id;
+    });
+    t.mock.method(global, 'clearTimeout', (id) => timers.delete(id));
+    t.mock.method(global, 'setInterval', (callback, delay) => {
+        const id = { delay, unref() {} };
+        intervals.set(id, callback);
+        return id;
+    });
+    t.mock.method(global, 'clearInterval', (id) => intervals.delete(id));
+    return {
+        timers,
+        intervals,
+        runAllTimers() {
+            const entries = [...timers.entries()];
+            timers.clear();
+            for (const [, cb] of entries) cb();
+        },
+        runNextTimer() {
+            const first = timers.entries().next();
+            if (first.done) return false;
+            const [id, cb] = first.value;
+            timers.delete(id);
+            cb();
+            return true;
+        },
+        runAllIntervals() {
+            for (const [, cb] of [...intervals.entries()]) cb();
+        },
+    };
+}
+
+function makeConnectedSdk(SDK, opts = {}) {
+    const sdk = new SDK({ password: false, turnServers: false, ...opts });
+    const sent = [];
+    sdk.state.connected = true;
+    sdk.signaling = {
+        readyState: global.WebSocket.OPEN,
+        send(raw) {
+            sent.push(JSON.parse(raw));
+        },
+        close() {},
+    };
+    return { sdk, sent };
+}
+
+function makeFakeChannel(label) {
+    return {
+        label,
+        readyState: 'open',
+        bufferedAmount: 0,
+        closed: false,
+        sent: [],
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        send(msg) {
+            this.sent.push(msg);
+        },
+        close() {
+            if (this.closed) return;
+            this.closed = true;
+            this.readyState = 'closed';
+            if (typeof this.onclose === 'function') this.onclose();
+        },
+        deliver(data) {
+            if (typeof this.onmessage === 'function') this.onmessage({ data });
+        },
+    };
+}
+
+for (const [bundleName, SDK] of TARGETS) {
+    // =========================================================================
+    // Issue #33: on() / off() / once() event alias semantics
+    // =========================================================================
+    test(`[${bundleName}] #33: once() fires once, off() cancels once(), wrong event does not cancel`, () => {
+        const sdk = new SDK({ password: false, turnServers: false });
+        const emit = (type, detail) => sdk.dispatchEvent(new CustomEvent(type, { detail }));
+
+        // Ordinary once() fires exactly once.
+        let count = 0;
+        const h1 = () => { count++; };
+        sdk.once('ready', h1);
+        emit('ready');
+        emit('ready');
+        assert.equal(count, 1);
+
+        // once() then off() with same event/handler -> 0 callbacks.
+        let cancelledCount = 0;
+        const h2 = () => { cancelledCount++; };
+        sdk.once('ready', h2);
+        sdk.off('ready', h2);
+        emit('ready');
+        emit('ready');
+        assert.equal(cancelledCount, 0);
+
+        // Repeat off() is a safe no-op.
+        assert.doesNotThrow(() => sdk.off('ready', h2));
+
+        // once() then off() on a different event leaves original intact.
+        let wrongEvtCount = 0;
+        const h3 = () => { wrongEvtCount++; };
+        sdk.once('ready', h3);
+        sdk.off('other', h3);
+        emit('ready');
+        emit('ready');
+        assert.equal(wrongEvtCount, 1);
+
+        // Direct EventTarget addEventListener still works and can be removed by off().
+        let directCount = 0;
+        const hDirect = () => { directCount++; };
+        sdk.addEventListener('direct', hDirect);
+        emit('direct');
+        sdk.off('direct', hDirect);
+        emit('direct');
+        assert.equal(directCount, 1);
+    });
+
+    test(`[${bundleName}] #33: repeated once(), mixed on()/once(), and re-registration inside callback`, () => {
+        const sdk = new SDK({ password: false, turnServers: false });
+        const emit = (type, detail) => sdk.dispatchEvent(new CustomEvent(type, { detail }));
+
+        // Two once registrations then off() once (Node-style LIFO) leaves 1.
+        let twoOnce = 0;
+        const hTwo = () => { twoOnce++; };
+        sdk.once('tick', hTwo);
+        sdk.once('tick', hTwo);
+        sdk.off('tick', hTwo);
+        emit('tick');
+        emit('tick');
+        assert.equal(twoOnce, 1);
+
+        // Mixed on() then once() then off() removes most-recent once(), keeping on().
+        let mixedA = 0;
+        const hMixedA = () => { mixedA++; };
+        sdk.on('mixA', hMixedA);
+        sdk.once('mixA', hMixedA);
+        sdk.off('mixA', hMixedA);
+        emit('mixA');
+        emit('mixA');
+        assert.equal(mixedA, 2);
+        sdk.off('mixA', hMixedA);
+        emit('mixA');
+        assert.equal(mixedA, 2);
+
+        // Mixed once() then on() then off() removes most-recent on(), keeping once().
+        let mixedB = 0;
+        const hMixedB = () => { mixedB++; };
+        sdk.once('mixB', hMixedB);
+        sdk.on('mixB', hMixedB);
+        sdk.off('mixB', hMixedB);
+        emit('mixB');
+        emit('mixB');
+        assert.equal(mixedB, 1);
+
+        // Re-registration inside once() callback works cleanly and can subsequently be cancelled.
+        let reRegCalls = 0;
+        const hReReg = () => {
+            reRegCalls++;
+            if (reRegCalls === 1) {
+                sdk.once('chain', hReReg);
+            }
+        };
+        sdk.once('chain', hReReg);
+        emit('chain');
+        assert.equal(reRegCalls, 1);
+        sdk.off('chain', hReReg);
+        emit('chain');
+        assert.equal(reRegCalls, 1, 're-registered once() inside callback must be cancellable via off()');
+
+        // Re-registered once() fires if not cancelled.
+        let reReg2 = 0;
+        const hReReg2 = () => {
+            reReg2++;
+            if (reReg2 === 1) sdk.once('chain2', hReReg2);
+        };
+        sdk.once('chain2', hReReg2);
+        emit('chain2');
+        emit('chain2');
+        emit('chain2');
+        assert.equal(reReg2, 2);
+    });
+
+    // =========================================================================
+    // Issue #35: stopViewing per-stream operation fencing & deferred cleanup
+    // =========================================================================
+    test(`[${bundleName}] #35: stopViewing during pending hash cancels attempt without sending play`, async (t) => {
+        fakeTimers(t);
+        const { sdk, sent } = makeConnectedSdk(SDK, { password: 'secret' });
+        const hashA = deferred();
+        sdk._hashStreamID = () => hashA.promise;
+
+        const stopped = [];
+        sdk.on('viewingStopped', (e) => stopped.push(e.detail.streamID));
+
+        const pA = sdk.view('sample');
+        await flush();
+        sdk.stopViewing('sample');
+        await flush();
+
+        hashA.resolve('hash_A');
+        await assert.rejects(pA, /cancelled/i);
+        await flush();
+
+        assert.equal(sent.length, 0, 'stopped attempt must never send play');
+        assert.equal(sdk._pendingViews.has('sample'), false);
+        assert.equal(sdk._connectionIntent.views.has('sample'), false);
+        assert.equal(sdk._stoppedViews.has('sample'), true);
+        assert.deepEqual(stopped, ['sample']);
+    });
+
+    test(`[${bundleName}] #35: stop + restart out-of-order hash preserves replacement and rejects stale`, async (t) => {
+        const clock = fakeTimers(t);
+        const { sdk, sent } = makeConnectedSdk(SDK, { password: 'secret' });
+        const hashA = deferred();
+        const hashB = deferred();
+        let n = 0;
+        sdk._hashStreamID = () => (++n === 1 ? hashA.promise : hashB.promise);
+
+        const pA = sdk.view('sample', { audio: false });
+        const pAErr = pA.then(() => null, (err) => err);
+        await flush();
+        sdk.stopViewing('sample');
+        const pB = sdk.view('sample', { audio: true });
+        await flush();
+
+        // Resolve replacement B first, then stale A.
+        hashB.resolve('hash_B');
+        await flush();
+        hashA.resolve('hash_A');
+        assert.match((await pAErr)?.message || '', /cancelled|superseded/i);
+        await flush();
+
+        assert.deepEqual(sent, [{ request: 'play', streamID: 'hash_B' }]);
+        assert.equal(sdk._pendingViews.get('sample')?.hashedStreamID, 'hash_B');
+        assert.equal(sdk._pendingViews.get('sample')?.options?.audio, true);
+        assert.equal(sdk._stoppedViews.has('sample'), false);
+
+        // Attach connection for B so pB resolves cleanly.
+        const pcB = { id: 'pcB', close() {} };
+        sdk.connections.set('u1', { viewer: { streamID: 'sample', pc: pcB } });
+        clock.runAllIntervals();
+        assert.equal(await pB, pcB);
+    });
+
+    test(`[${bundleName}] #35: stopViewing during pending wait rejects caller and does not schedule retry; unrelated stream proceeds`, async (t) => {
+        const clock = fakeTimers(t);
+        const { sdk, sent } = makeConnectedSdk(SDK, { password: false });
+
+        const pA = sdk.view('streamA');
+        const pOther = sdk.view('streamB');
+        await flush();
+        assert.equal(sent.length, 2);
+
+        sdk.stopViewing('streamA');
+        await assert.rejects(pA, /stopped|cancelled/i);
+        assert.equal(sdk._viewRetryTimers.has('streamA'), false);
+
+        // Unrelated streamB still resolves normally.
+        const pcOther = { id: 'pcOther', close() {} };
+        sdk.connections.set('uB', { viewer: { streamID: 'streamB', pc: pcOther } });
+        clock.runAllIntervals();
+        assert.equal(await pOther, pcOther);
+    });
+
+    test(`[${bundleName}] #35: ordinary timeout sets up retry and stopViewing cancels retry; disconnect cancels wait`, async (t) => {
+        const clock = fakeTimers(t);
+        const { sdk, sent } = makeConnectedSdk(SDK, { password: false });
+
+        // Timeout -> schedules retry.
+        const p1 = sdk.view('retryStream');
+        await flush();
+        assert.equal(sent.length, 1);
+        clock.runNextTimer(); // 15s view wait timeout
+        assert.equal(await p1, null);
+        assert.equal(sdk._viewRetryTimers.has('retryStream'), true);
+
+        // Stop cancels the pending retry timer.
+        sdk.stopViewing('retryStream');
+        assert.equal(sdk._viewRetryTimers.has('retryStream'), false);
+        clock.runAllTimers();
+        await flush();
+        assert.equal(sent.length, 1, 'stopped retry must not send another play');
+
+        // Intentional disconnect cancels an active wait.
+        const p2 = sdk.view('discStream');
+        const p2Err = p2.then(() => null, (err) => err);
+        await flush();
+        const discPromise = sdk.disconnect();
+        assert.match((await p2Err)?.message || '', /disconnect/i);
+        clock.runAllTimers();
+        await discPromise;
+    });
+
+    test(`[${bundleName}] #35: deferred stopViewing bye flush never closes a newer replacement viewer or emits stale viewingStopped`, async (t) => {
+        const clock = fakeTimers(t);
+        const { sdk } = makeConnectedSdk(SDK, { password: false });
+
+        let oldClosed = false;
+        let newClosed = false;
+        const oldDc = {
+            readyState: 'open',
+            bufferedAmount: 64, // delays bye flush until timer tick
+            sent: [],
+            send(m) { this.sent.push(JSON.parse(m)); },
+        };
+        const oldViewer = {
+            uuid: 'peer-1',
+            streamID: 'live1',
+            pc: { close() { oldClosed = true; } },
+            dataChannel: oldDc,
+        };
+        sdk.connections.set('peer-1', { viewer: oldViewer });
+
+        const stoppedEvents = [];
+        sdk.on('viewingStopped', (e) => stoppedEvents.push(e.detail.streamID));
+
+        // Start stopViewing while oldDc still has buffered bytes (deferred cleanup).
+        sdk.stopViewing('live1');
+        assert.deepEqual(oldDc.sent, [{ bye: true }]);
+        assert.equal(oldClosed, false);
+
+        // Restart viewing on the same streamID + peer UUID BEFORE old bye flush finishes.
+        const newViewer = {
+            uuid: 'peer-1',
+            streamID: 'live1',
+            pc: { close() { newClosed = true; } },
+            dataChannel: { readyState: 'open', bufferedAmount: 0, send() {} },
+        };
+        const pNew = sdk.view('live1');
+        await flush();
+        sdk.connections.set('peer-1', { viewer: newViewer });
+        clock.runAllIntervals();
+        assert.equal(await pNew, newViewer.pc);
+
+        // Now finish flushing the old bye buffer and run deferred cleanup.
+        oldDc.bufferedAmount = 0;
+        clock.runAllTimers();
+        await flush();
+
+        assert.equal(oldClosed, true, 'captured old viewer must be closed');
+        assert.equal(newClosed, false, 'replacement viewer must NOT be closed by stale deferred cleanup');
+        assert.equal(sdk.connections.get('peer-1')?.viewer, newViewer, 'replacement viewer must remain registered');
+        assert.deepEqual(stoppedEvents, [], 'must not emit stale viewingStopped over active replacement viewer');
+    });
+
+    // =========================================================================
+    // Issue #32: stale file channel retirement & transfer ownership fencing
+    // =========================================================================
+    test(`[${bundleName}] #32: stale channel close / delayed header / EOF1 / EOF2 never corrupt retry B`, async (t) => {
+        for (const staleAction of ['close_before_header', 'delayed_eof1', 'delayed_eof2']) {
+            const clock = fakeTimers(t);
+            const { sdk } = makeConnectedSdk(SDK, { password: false });
+            sdk._sendDataInternal = () => {};
+            const conn = { uuid: 'peerA', streamID: 's1' };
+
+            const events = [];
+            for (const ev of ['fileTransferStart', 'fileTransferProgress', 'fileTransferComplete', 'fileTransferError', 'fileTransferCancelled']) {
+                sdk.on(ev, (e) => events.push({ ev, detail: e.detail }));
+            }
+
+            // 1. Request A + attach channel A before A's header arrives.
+            const reqA = sdk.requestFile('peerA', 'file1', { timeout: 100 });
+            const chA = makeFakeChannel('file1');
+            sdk._setupFileReceiveChannel(conn, chA, 'file1');
+
+            // 2. Fire A's start timeout -> A rejects and map entry is removed.
+            clock.runNextTimer();
+            await assert.rejects(reqA, /did not start transfer/i);
+
+            // 3. Retry same file as request B.
+            const reqB = sdk.requestFile('peerA', 'file1', { timeout: 100 });
+            assert.equal(sdk._inboundTransfers.has('peerA:file1'), true);
+
+            // 4. Old channel A fires stale event before B's real channel arrives.
+            if (staleAction === 'close_before_header') {
+                chA.close();
+            } else if (staleAction === 'delayed_eof1') {
+                chA.deliver(JSON.stringify({ type: 'filetransfer', id: 'file1', filename: 'a.bin', size: 1 }));
+                chA.deliver(new Uint8Array([0xaa]));
+                chA.deliver('EOF1');
+            } else if (staleAction === 'delayed_eof2') {
+                chA.deliver(JSON.stringify({ type: 'filetransfer', id: 'file1', filename: 'a.bin', size: 1 }));
+                chA.deliver('EOF2');
+            }
+
+            // B must STILL be registered and no stale error/complete/start events emitted for A.
+            assert.equal(sdk._inboundTransfers.has('peerA:file1'), true, `${staleAction}: B must stay registered`);
+            assert.equal(events.length, 0, `${staleAction}: stale channel A must not emit misleading events`);
+
+            // 5. Real channel B delivers header + 1 byte + EOF1 -> B resolves cleanly!
+            const chB = makeFakeChannel('file1');
+            sdk._setupFileReceiveChannel(conn, chB, 'file1');
+            chB.deliver(JSON.stringify({ type: 'filetransfer', id: 'file1', filename: 'b.bin', size: 1 }));
+            chB.deliver(new Uint8Array([0x42]));
+            chB.deliver('EOF1');
+
+            const resB = await reqB;
+            assert.equal(resB.id, 'file1');
+            assert.equal(resB.name, 'b.bin');
+            assert.deepEqual(Array.from(resB.bytes), [0x42]);
+            assert.equal(sdk._inboundTransfers.has('peerA:file1'), false);
+        }
+    });
+
+    test(`[${bundleName}] #32: closed unbound channel stays permanently retired; normal, unsolicited, renamed, duplicate, premature close, size mismatch, and reentrant handlers`, async (t) => {
+        const clock = fakeTimers(t);
+        const { sdk } = makeConnectedSdk(SDK, { password: false });
+        sdk._sendDataInternal = () => {};
+        const conn = { uuid: 'peerA', streamID: 's1' };
+
+        // A) Closed channel is permanently retired so queued post-close frames cannot bind a later requestFile.
+        const chStale = makeFakeChannel('renamed_old');
+        sdk._setupFileReceiveChannel(conn, chStale, 'renamed_old');
+        chStale.close();
+        const reqAfterClose = sdk.requestFile('peerA', 'f_after', { timeout: 100 });
+        chStale.deliver(JSON.stringify({ type: 'filetransfer', id: 'f_after', filename: 'stale.bin', size: 1 }));
+        chStale.deliver(new Uint8Array([0xff]));
+        chStale.deliver('EOF1');
+        assert.equal(sdk._inboundTransfers.get('peerA:f_after')?.started, false, 'retired closed channel must not bind replacement');
+        const chReal = makeFakeChannel('f_after');
+        sdk._setupFileReceiveChannel(conn, chReal, 'f_after');
+        chReal.deliver(JSON.stringify({ type: 'filetransfer', id: 'f_after', filename: 'real.bin', size: 1 }));
+        chReal.deliver(new Uint8Array([0x77]));
+        chReal.deliver('EOF1');
+        assert.deepEqual(Array.from((await reqAfterClose).bytes), [0x77]);
+
+        // B) Renamed channel uses authoritative header id.
+        const reqRen = sdk.requestFile('peerA', 'sendChannel', { timeout: 100 });
+        const chRen = makeFakeChannel('file_sendChannel');
+        sdk._setupFileReceiveChannel(conn, chRen, 'file_sendChannel');
+        chRen.deliver(JSON.stringify({ type: 'filetransfer', id: 'sendChannel', filename: 'ren.txt', size: 2 }));
+        chRen.deliver(new Uint8Array([1, 2]));
+        chRen.deliver('EOF1');
+        assert.deepEqual(Array.from((await reqRen).bytes), [1, 2]);
+
+        // C) Unsolicited transfer still emits fileTransferStart + fileTransferComplete cleanly.
+        const unsolicited = [];
+        sdk.on('fileTransferComplete', (e) => unsolicited.push(e.detail));
+        const chUnsol = makeFakeChannel('unsol_id');
+        sdk._setupFileReceiveChannel(conn, chUnsol, 'unsol_id');
+        chUnsol.deliver(JSON.stringify({ type: 'filetransfer', id: 'unsol_id', filename: 'hi.txt', size: 1 }));
+        chUnsol.deliver(new Uint8Array([9]));
+        chUnsol.deliver('EOF1');
+        assert.equal(unsolicited.length, 1);
+        assert.equal(unsolicited[0].id, 'unsol_id');
+
+        // D) Duplicate channel opening while transfer already claimed does NOT break the active transfer.
+        const reqDup = sdk.requestFile('peerA', 'dup1', { timeout: 100 });
+        const chPrimary = makeFakeChannel('dup1');
+        sdk._setupFileReceiveChannel(conn, chPrimary, 'dup1');
+        const chDup = makeFakeChannel('dup1');
+        sdk._setupFileReceiveChannel(conn, chDup, 'dup1');
+        chDup.deliver(JSON.stringify({ type: 'filetransfer', id: 'dup1', filename: 'dup.bin', size: 1 }));
+        chDup.close();
+        chPrimary.deliver(JSON.stringify({ type: 'filetransfer', id: 'dup1', filename: 'ok.bin', size: 1 }));
+        chPrimary.deliver(new Uint8Array([0x55]));
+        chPrimary.deliver('EOF1');
+        assert.deepEqual(Array.from((await reqDup).bytes), [0x55]);
+
+        // E) Premature close of active channel rejects as intended.
+        const reqClose = sdk.requestFile('peerA', 'premature1', { timeout: 100 });
+        const chPrem = makeFakeChannel('premature1');
+        sdk._setupFileReceiveChannel(conn, chPrem, 'premature1');
+        chPrem.deliver(JSON.stringify({ type: 'filetransfer', id: 'premature1', filename: 'cut.bin', size: 10 }));
+        chPrem.close();
+        await assert.rejects(reqClose, /closed before completion/i);
+
+        // F) Partial-byte mismatch rejects loudly.
+        const reqShort = sdk.requestFile('peerA', 'short1', { timeout: 100 });
+        const chShort = makeFakeChannel('short1');
+        sdk._setupFileReceiveChannel(conn, chShort, 'short1');
+        chShort.deliver(JSON.stringify({ type: 'filetransfer', id: 'short1', filename: 'short.bin', size: 4 }));
+        chShort.deliver(new Uint8Array([1, 2]));
+        chShort.deliver('EOF1');
+        await assert.rejects(reqShort, /Incomplete transfer/i);
+
+        // G) Reentrant requestFile inside fileTransferComplete listener registers fresh transfer cleanly.
+        let reentrantReq = null;
+        sdk.once('fileTransferComplete', (e) => {
+            if (e.detail.id === 'reent1') {
+                reentrantReq = sdk.requestFile('peerA', 'reent1', { timeout: 100 });
+            }
+        });
+        const reqRe1 = sdk.requestFile('peerA', 'reent1', { timeout: 100 });
+        const chRe1 = makeFakeChannel('reent1');
+        sdk._setupFileReceiveChannel(conn, chRe1, 'reent1');
+        chRe1.deliver(JSON.stringify({ type: 'filetransfer', id: 'reent1', filename: 'r1.bin', size: 1 }));
+        chRe1.deliver(new Uint8Array([0x11]));
+        chRe1.deliver('EOF1');
+        assert.deepEqual(Array.from((await reqRe1).bytes), [0x11]);
+        assert.ok(reentrantReq, 'reentrant handler should have queued second request');
+        assert.equal(sdk._inboundTransfers.has('peerA:reent1'), true, 'completion of first must not delete reentrant second');
+
+        const chRe2 = makeFakeChannel('reent1');
+        sdk._setupFileReceiveChannel(conn, chRe2, 'reent1');
+        chRe2.deliver(JSON.stringify({ type: 'filetransfer', id: 'reent1', filename: 'r2.bin', size: 1 }));
+        chRe2.deliver(new Uint8Array([0x22]));
+        chRe2.deliver('EOF1');
+        assert.deepEqual(Array.from((await reentrantReq).bytes), [0x22]);
+
+        clock.runAllTimers();
+    });
+}
