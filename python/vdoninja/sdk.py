@@ -1700,15 +1700,16 @@ class VDONinja:
         request_id = str(uuid_module.uuid4())
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending_requests[request_id] = {"future": fut, "target": target_uuid}
-        ok = self.send_data({"type": "request", "requestType": request_type, "requestId": request_id, "data": data}, target_uuid)
-        if not ok:
-            self._pending_requests.pop(request_id, None)
-            raise VDONinjaError("no open data channel to peer")
         try:
-            return await asyncio.wait_for(fut, timeout)
-        except asyncio.TimeoutError:
+            ok = self.send_data({"type": "request", "requestType": request_type, "requestId": request_id, "data": data}, target_uuid)
+            if not ok:
+                raise VDONinjaError("no open data channel to peer")
+            try:
+                return await asyncio.wait_for(fut, timeout)
+            except asyncio.TimeoutError:
+                raise VDONinjaError(f"request timeout: {request_type}")
+        finally:
             self._pending_requests.pop(request_id, None)
-            raise VDONinjaError(f"request timeout: {request_type}")
 
     def respond(self, request_id: str, data: Any, target_uuid: str) -> bool:
         return self.send_data({"type": "response", "requestId": request_id, "data": data}, target_uuid)
