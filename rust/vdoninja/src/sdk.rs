@@ -163,6 +163,7 @@ struct State {
     room_waiters: Vec<oneshot::Sender<()>>,
     intent_room: Option<RoomIntent>,
     publishing: bool,
+    publish_gen: u64,
     data_only: bool,
     stream_id: Option<String>,
     local_tracks: Vec<Arc<dyn TrackLocal>>,
@@ -345,6 +346,36 @@ impl Drop for PendingRequestGuard {
     }
 }
 
+/// Removes an `inbound` file transfer entry, clears buffered chunks, and aborts
+/// its start timer if `VdoNinja::request_file` is dropped or cancelled.
+struct InboundTransferGuard {
+    inner: Arc<Inner>,
+    key: String,
+    transfer: Arc<InboundTransfer>,
+    timer: Option<JoinHandle<()>>,
+}
+
+impl Drop for InboundTransferGuard {
+    fn drop(&mut self) {
+        if let Some(t) = self.timer.take() {
+            t.abort();
+        }
+        if let Ok(mut st) = self.inner.st.lock() {
+            let matches = st
+                .inbound
+                .get(&self.key)
+                .map(|cur| Arc::ptr_eq(cur, &self.transfer))
+                .unwrap_or(false);
+            if matches {
+                st.inbound.remove(&self.key);
+            }
+        }
+        if let Ok(mut s) = self.transfer.state.lock() {
+            s.chunks.clear();
+        }
+    }
+}
+
 impl PcHandler {
     fn get(&self) -> Option<(Arc<Inner>, Arc<Connection>)> {
         let inner = self.inner.upgrade()?;
@@ -476,6 +507,7 @@ impl VdoNinja {
                 room_waiters: vec![],
                 intent_room: None,
                 publishing: false,
+                publish_gen: 0,
                 data_only: false,
                 stream_id: None,
                 local_tracks: vec![],
@@ -547,15 +579,19 @@ impl VdoNinja {
     /// Leaves by disconnecting peers and signaling; the server has no leave message.
     /// Call connect() before joining another room or publishing again.
     pub async fn leave_room(&self) {
-        let room = {
+        let (room, had_pending) = {
             let mut st = self.inner.st.lock().unwrap();
+            let pending = !st.room_waiters.is_empty() || st.intent_room.is_some();
             st.room_joined = false;
             st.intent_room = None;
-            std::mem::take(&mut st.room)
+            st.room_waiters.clear();
+            (std::mem::take(&mut st.room), pending)
         };
-        if !room.is_empty() {
+        if !room.is_empty() || had_pending {
             self.disconnect().await;
-            self.inner.emit(Event::RoomLeft { room });
+            if !room.is_empty() {
+                self.inner.emit(Event::RoomLeft { room });
+            }
         }
     }
 
@@ -1016,6 +1052,26 @@ impl VdoNinja {
         stream: bool,
         timeout: Duration,
     ) -> Result<FileResult> {
+        let inner = self.inner.clone();
+        let target = uuid.to_string();
+        self.request_file_with_sender(uuid, file_id, stream, timeout, move |msg| async move {
+            inner.send_raw_control(&target, &msg).await
+        })
+        .await
+    }
+
+    async fn request_file_with_sender<F, Fut>(
+        &self,
+        uuid: &str,
+        file_id: &str,
+        stream: bool,
+        timeout: Duration,
+        send: F,
+    ) -> Result<FileResult>
+    where
+        F: FnOnce(Value) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
         let (tx, rx) = oneshot::channel();
         let transfer = Arc::new(InboundTransfer {
             id: file_id.to_string(),
@@ -1034,22 +1090,24 @@ impl VdoNinja {
             .unwrap()
             .inbound
             .insert(key.clone(), transfer.clone());
-        if !self
-            .inner
-            .send_raw_control(uuid, &json!({"requestFile": file_id}))
-            .await
-        {
-            self.inner.st.lock().unwrap().inbound.remove(&key);
+        let mut guard = InboundTransferGuard {
+            inner: self.inner.clone(),
+            key: key.clone(),
+            transfer: transfer.clone(),
+            timer: None,
+        };
+        if !send(json!({"requestFile": file_id})).await {
             return Err(Error::NoDataChannel);
         }
         let inner = self.inner.clone();
         let t2 = transfer.clone();
         let k2 = key.clone();
-        let start_timer = tokio::spawn(async move {
+        guard.timer = Some(tokio::spawn(async move {
             tokio::time::sleep(timeout).await;
             let mut s = t2.state.lock().unwrap();
             if !s.started {
                 inner.st.lock().unwrap().inbound.remove(&k2);
+                s.chunks.clear();
                 if let Some(done) = s.done.take() {
                     let _ = done.send(Err(Error::FileTransfer(format!(
                         "file transfer {} did not start",
@@ -1057,10 +1115,8 @@ impl VdoNinja {
                     ))));
                 }
             }
-        });
-        let result = rx.await.unwrap_or(Err(Error::Cancelled));
-        start_timer.abort();
-        result
+        }));
+        rx.await.unwrap_or(Err(Error::Cancelled))
     }
 
     /// Opens an additional data channel in the reserved `x-` namespace
@@ -1452,11 +1508,54 @@ impl Inner {
         }
     }
 
+    fn abort_peer_operations(&self, uuid: &str) {
+        let prefix = format!("{uuid}:");
+        let (pending, inbound): (Vec<_>, Vec<Arc<InboundTransfer>>) = {
+            let mut st = self.st.lock().unwrap();
+            let mut pending = vec![];
+            let req_keys: Vec<String> = st
+                .pending_requests
+                .iter()
+                .filter(|(_, (target, _))| target == uuid)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in req_keys {
+                if let Some((_, tx)) = st.pending_requests.remove(&k) {
+                    pending.push(tx);
+                }
+            }
+            let mut inbound = vec![];
+            let file_keys: Vec<String> = st
+                .inbound
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect();
+            for k in file_keys {
+                if let Some(t) = st.inbound.remove(&k) {
+                    inbound.push(t);
+                }
+            }
+            (pending, inbound)
+        };
+        for tx in pending {
+            let _ = tx.send(Err(Error::Cancelled));
+        }
+        for t in inbound {
+            let mut s = t.state.lock().unwrap();
+            s.chunks.clear();
+            if let Some(done) = s.done.take() {
+                let _ = done.send(Err(Error::Cancelled));
+            }
+        }
+    }
+
     async fn disconnect(self: Arc<Self>) {
         let (conns, pending, inbound, tasks) = {
             let mut st = self.st.lock().unwrap();
             st.intentional = true;
             st.generation += 1;
+            st.publish_gen += 1;
             st.connected = false;
             st.room_joined = false;
             st.publishing = false;
@@ -1497,7 +1596,9 @@ impl Inner {
             let _ = tx.send(Err(Error::Cancelled));
         }
         for t in inbound {
-            if let Some(done) = t.state.lock().unwrap().done.take() {
+            let mut s = t.state.lock().unwrap();
+            s.chunks.clear();
+            if let Some(done) = s.done.take() {
                 let _ = done.send(Err(Error::Cancelled));
             }
         }
@@ -1602,11 +1703,18 @@ impl Inner {
         match tokio::time::timeout(Duration::from_secs(10), rx).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => return Err(Error::Cancelled),
-            Err(_) => return Err(Error::RoomJoinTimeout),
+            Err(_) => {
+                self.st
+                    .lock()
+                    .unwrap()
+                    .room_waiters
+                    .retain(|tx| !tx.is_closed());
+                return Err(Error::RoomJoinTimeout);
+            }
         }
         {
             let mut st = self.st.lock().unwrap();
-            if generation != st.generation || st.intentional {
+            if generation != st.generation || st.intentional || st.intent_room.is_none() {
                 return Err(Error::Cancelled);
             }
             st.room = room.clone();
@@ -1624,7 +1732,7 @@ impl Inner {
         data_only: bool,
         opts: PublishOptions,
     ) -> Result<String> {
-        let (generation, stream_id, room_joined) = {
+        let (generation, publish_gen, stream_id, room_joined) = {
             let mut st = self.st.lock().unwrap();
             if !st.connected {
                 return Err(Error::NotConnected);
@@ -1640,7 +1748,7 @@ impl Inner {
                 Some(s) if !s.is_empty() => sanitize_stream_id(s),
                 _ => st.stream_id.clone().unwrap_or_else(generate_stream_id),
             };
-            (st.generation, sid, st.room_joined)
+            (st.generation, st.publish_gen, sid, st.room_joined)
         };
         if !room_joined {
             if let Some(room) = &opts.room {
@@ -1651,7 +1759,7 @@ impl Inner {
         }
         {
             let mut st = self.st.lock().unwrap();
-            if generation != st.generation || st.intentional {
+            if generation != st.generation || st.intentional || publish_gen != st.publish_gen {
                 return Err(Error::Cancelled);
             }
             st.stream_id = Some(stream_id.clone());
@@ -1682,6 +1790,7 @@ impl Inner {
     async fn stop_publishing(self: Arc<Self>) {
         let sid = {
             let mut st = self.st.lock().unwrap();
+            st.publish_gen += 1;
             if !st.publishing && st.stream_id.is_none() {
                 return;
             }
@@ -1775,7 +1884,10 @@ impl Inner {
                 self.prune_view_waiters(stream_id);
                 {
                     let st = self.st.lock().unwrap();
-                    if generation != st.generation || st.intentional {
+                    if generation != st.generation
+                        || st.intentional
+                        || st.stopped_views.contains(stream_id)
+                    {
                         return Err(Error::Cancelled);
                     }
                 }
@@ -1835,6 +1947,7 @@ impl Inner {
                 t.abort();
             }
             st.pending_views.remove(stream_id);
+            st.view_waiters.remove(stream_id);
             if let Some(info) = st.streams.get_mut(stream_id) {
                 info.state = "available";
             }
@@ -2092,31 +2205,73 @@ impl Inner {
     }
 
     async fn handle_offer_request(self: &Arc<Self>, uuid: &str, session: Option<String>) {
-        let stream_id = {
+        let (generation, publish_gen, stream_id) = {
             let st = self.st.lock().unwrap();
             if !st.publishing {
                 return;
             }
-            st.stream_id.clone()
+            (st.generation, st.publish_gen, st.stream_id.clone())
+        };
+        let is_publish_stale = |conn: &Arc<Connection>| -> bool {
+            let st = self.st.lock().unwrap();
+            !st.publishing
+                || st.intentional
+                || st.generation != generation
+                || st.publish_gen != publish_gen
+                || !self.is_current(conn)
+        };
+        let discard_pub = |conn: &Arc<Connection>| {
+            let mut conns = self.conns.lock().unwrap();
+            if let Some(p) = conns.get_mut(uuid) {
+                if p.publisher
+                    .as_ref()
+                    .map(|x| Arc::ptr_eq(x, conn))
+                    .unwrap_or(false)
+                {
+                    p.publisher = None;
+                }
+                if p.is_empty() {
+                    conns.remove(uuid);
+                }
+            }
+            close_later(conn.clone());
         };
         let conn = match self.create_connection(uuid, "publisher").await {
             Ok(c) => c,
             Err(e) => {
-                self.emit(Event::Error {
-                    message: e.to_string(),
-                    uuid: Some(uuid.into()),
-                });
+                let st = self.st.lock().unwrap();
+                if st.publishing && !st.intentional && st.generation == generation && st.publish_gen == publish_gen {
+                    drop(st);
+                    self.emit(Event::Error {
+                        message: e.to_string(),
+                        uuid: Some(uuid.into()),
+                    });
+                }
                 return;
             }
         };
+        if is_publish_stale(&conn) {
+            discard_pub(&conn);
+            return;
+        }
         {
             let mut cs = conn.cs.lock().unwrap();
             cs.stream_id = stream_id;
             cs.session = Some(session.unwrap_or_else(generate_session));
         }
         match self.create_offer(&conn, false).await {
-            Ok(offer) => self.send_description(&conn, &offer, true, true).await,
+            Ok(offer) => {
+                if is_publish_stale(&conn) {
+                    discard_pub(&conn);
+                    return;
+                }
+                self.send_description(&conn, &offer, true, true).await;
+            }
             Err(e) => {
+                if is_publish_stale(&conn) {
+                    discard_pub(&conn);
+                    return;
+                }
                 log::debug!("create offer for {uuid} failed: {e}");
                 self.emit(Event::Error {
                     message: format!("failed to create offer: {e}"),
@@ -2137,17 +2292,27 @@ impl Inner {
         let mut retry = None;
         let mut closing = vec![];
         if let Some(p) = pair {
-            // Only bye re-requests the stream (JS _handleBye); hangup does not.
+            // Only bye re-requests an actively viewed stream (JS _handleBye); hangup does not.
             if let (Some(v), "bye") = (&p.viewer, kind) {
                 if let Some(sid) = v.stream_id() {
                     let st = self.st.lock().unwrap();
-                    if !st.intentional && !st.stopped_views.contains(&sid) {
-                        retry = Some((sid, v.cs.lock().unwrap().view_options.clone()));
+                    if !st.intentional
+                        && !st.stopped_views.contains(&sid)
+                        && st.view_intent.contains_key(&sid)
+                    {
+                        retry = Some((
+                            sid.clone(),
+                            st.view_intent
+                                .get(&sid)
+                                .cloned()
+                                .unwrap_or_else(|| v.cs.lock().unwrap().view_options.clone()),
+                        ));
                     }
                 }
             }
             closing.extend([p.publisher, p.viewer].into_iter().flatten());
         }
+        self.abort_peer_operations(uuid);
         if let Some((sid, opts)) = retry {
             if let Some(info) = self.st.lock().unwrap().streams.get_mut(&sid) {
                 info.state = "disconnected";
@@ -2442,8 +2607,42 @@ impl Inner {
         desc: SessionDescription,
         via: Option<&Arc<Connection>>,
     ) {
+        let generation = self.st.lock().unwrap().generation;
         let raw_stream = jstr(msg, "streamID");
         let clean = raw_stream.as_deref().map(|s| self.strip_hash(s));
+        let is_offer_stale = |conn: Option<&Arc<Connection>>| -> bool {
+            let st = self.st.lock().unwrap();
+            st.intentional
+                || generation != st.generation
+                || clean
+                    .as_deref()
+                    .map(|s| {
+                        st.stopped_views.contains(s)
+                            || st.stopped_views.contains(&sanitize_stream_id(s))
+                    })
+                    .unwrap_or(false)
+                || conn.map(|c| !self.is_current(c)).unwrap_or(false)
+        };
+        let discard_new_viewer = |conn: &Arc<Connection>| {
+            let mut conns = self.conns.lock().unwrap();
+            if let Some(p) = conns.get_mut(uuid) {
+                if p.viewer
+                    .as_ref()
+                    .map(|x| Arc::ptr_eq(x, conn))
+                    .unwrap_or(false)
+                {
+                    p.viewer = None;
+                }
+                if p.is_empty() {
+                    conns.remove(uuid);
+                }
+            }
+            close_later(conn.clone());
+        };
+        if is_offer_stale(None) {
+            log::debug!("ignoring stale offer for stopped/disconnected stream {clean:?}");
+            return;
+        }
         let mut conn = match via {
             Some(c) if c.kind == "viewer" => Some(c.clone()),
             _ => self.find_connection(uuid, Some("viewer")),
@@ -2465,6 +2664,7 @@ impl Inner {
                 conn = None;
             }
         }
+        let mut created_new = false;
         let conn = match conn {
             Some(c) => {
                 {
@@ -2479,6 +2679,9 @@ impl Inner {
                 c
             }
             None => {
+                if is_offer_stale(None) {
+                    return;
+                }
                 let opts = clean.as_ref().and_then(|s| {
                     let st = self.st.lock().unwrap();
                     st.pending_views
@@ -2489,18 +2692,25 @@ impl Inner {
                 let c = match self.create_connection(uuid, "viewer").await {
                     Ok(c) => c,
                     Err(e) => {
-                        self.emit(Event::Error {
-                            message: e.to_string(),
-                            uuid: Some(uuid.into()),
-                        });
+                        if !is_offer_stale(None) {
+                            self.emit(Event::Error {
+                                message: e.to_string(),
+                                uuid: Some(uuid.into()),
+                            });
+                        }
                         return;
                     }
                 };
+                created_new = true;
                 {
                     let mut cs = c.cs.lock().unwrap();
                     cs.session = session.clone();
                     cs.stream_id = clean.clone();
                     cs.view_options = opts.unwrap_or_default();
+                }
+                if is_offer_stale(Some(&c)) {
+                    discard_new_viewer(&c);
+                    return;
                 }
                 if let Some(s) = &clean {
                     if let Some(info) = self.st.lock().unwrap().streams.get_mut(s) {
@@ -2513,6 +2723,12 @@ impl Inner {
         let remote = match RTCSessionDescription::offer(desc.sdp) {
             Ok(d) => d,
             Err(e) => {
+                if is_offer_stale(Some(&conn)) {
+                    if created_new {
+                        discard_new_viewer(&conn);
+                    }
+                    return;
+                }
                 self.emit(Event::Error {
                     message: format!("bad offer: {e}"),
                     uuid: Some(uuid.into()),
@@ -2521,17 +2737,41 @@ impl Inner {
             }
         };
         if let Err(e) = conn.pc.set_remote_description(remote).await {
+            if is_offer_stale(Some(&conn)) {
+                if created_new {
+                    discard_new_viewer(&conn);
+                }
+                return;
+            }
             self.emit(Event::Error {
                 message: format!("failed to handle offer: {e}"),
                 uuid: Some(uuid.into()),
             });
             return;
         }
+        if is_offer_stale(Some(&conn)) {
+            if created_new {
+                discard_new_viewer(&conn);
+            }
+            return;
+        }
         conn.remote_set.store(true, Ordering::Release);
         self.drain_pending_ice(&conn, "local").await;
+        if is_offer_stale(Some(&conn)) {
+            if created_new {
+                discard_new_viewer(&conn);
+            }
+            return;
+        }
         let answer = match conn.pc.create_answer(None).await {
             Ok(a) => a,
             Err(e) => {
+                if is_offer_stale(Some(&conn)) {
+                    if created_new {
+                        discard_new_viewer(&conn);
+                    }
+                    return;
+                }
                 self.emit(Event::Error {
                     message: format!("failed to create answer: {e}"),
                     uuid: Some(uuid.into()),
@@ -2539,11 +2779,29 @@ impl Inner {
                 return;
             }
         };
+        if is_offer_stale(Some(&conn)) {
+            if created_new {
+                discard_new_viewer(&conn);
+            }
+            return;
+        }
         if let Err(e) = conn.pc.set_local_description(answer.clone()).await {
+            if is_offer_stale(Some(&conn)) {
+                if created_new {
+                    discard_new_viewer(&conn);
+                }
+                return;
+            }
             self.emit(Event::Error {
                 message: format!("failed to set answer: {e}"),
                 uuid: Some(uuid.into()),
             });
+            return;
+        }
+        if is_offer_stale(Some(&conn)) {
+            if created_new {
+                discard_new_viewer(&conn);
+            }
             return;
         }
         let wire = SessionDescription {
@@ -3033,6 +3291,9 @@ impl Inner {
         let sid = conn.stream_id();
         let opts = conn.cs.lock().unwrap().view_options.clone();
         conn.close().await;
+        if !self.conns.lock().unwrap().contains_key(&conn.uuid) {
+            self.abort_peer_operations(&conn.uuid);
+        }
         self.emit(Event::PeerDisconnected {
             uuid: conn.uuid.clone(),
         });
@@ -4883,6 +5144,268 @@ mod protocol_tests {
         let err = pending.await.unwrap_err();
         assert!(matches!(err, Error::Cancelled), "got {err:?}");
         assert!(sdk.inner.st.lock().unwrap().pending_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wave_ei_stop_viewing_cancels_inflight_view_waiter_immediately() {
+        let sdk = VdoNinja::new(Options {
+            no_password: true,
+            turn: TurnMode::Disabled,
+            stun_servers: vec![],
+            ..Default::default()
+        });
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        *sdk.inner.ws_tx.lock().unwrap() = Some(ws_tx);
+        sdk.inner.st.lock().unwrap().connected = true;
+
+        let sdk2 = sdk.clone();
+        let view_task = tokio::spawn(async move {
+            sdk2.view(
+                "camstop",
+                ViewOptions {
+                    timeout: Duration::from_secs(15),
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            sdk.inner
+                .st
+                .lock()
+                .unwrap()
+                .view_waiters
+                .get("camstop")
+                .map(|v| v.len()),
+            Some(1)
+        );
+
+        sdk.stop_viewing("camstop").await;
+        let res = tokio::time::timeout(Duration::from_secs(1), view_task)
+            .await
+            .expect("stop_viewing must wake in-flight view() immediately")
+            .unwrap();
+        assert!(matches!(res, Err(Error::Cancelled)), "expected Err(Error::Cancelled)");
+        assert!(
+            !sdk.inner
+                .st
+                .lock()
+                .unwrap()
+                .view_waiters
+                .contains_key("camstop")
+        );
+    }
+
+    #[tokio::test]
+    async fn wave_ei_leave_room_cancels_inflight_join_room_and_clears_waiters() {
+        let sdk = VdoNinja::new(Options {
+            no_password: true,
+            turn: TurnMode::Disabled,
+            stun_servers: vec![],
+            ..Default::default()
+        });
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        *sdk.inner.ws_tx.lock().unwrap() = Some(ws_tx);
+        sdk.inner.st.lock().unwrap().connected = true;
+
+        let sdk2 = sdk.clone();
+        let join_task = tokio::spawn(async move { sdk2.join_room("room-leave").await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(sdk.inner.st.lock().unwrap().room_waiters.len(), 1);
+        assert!(sdk.inner.st.lock().unwrap().room.is_empty());
+
+        sdk.leave_room().await;
+        let res = tokio::time::timeout(Duration::from_secs(1), join_task)
+            .await
+            .expect("leave_room must cancel in-flight join_room immediately")
+            .unwrap();
+        assert!(matches!(res, Err(Error::Cancelled)), "expected Err(Error::Cancelled)");
+        let st = sdk.inner.st.lock().unwrap();
+        assert!(!st.room_joined);
+        assert!(st.room.is_empty());
+        assert!(st.room_waiters.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wave_ei_handle_offer_fences_stopped_stream_without_creating_viewer() {
+        let sdk = VdoNinja::new(Options {
+            no_password: true,
+            turn: TurnMode::Disabled,
+            stun_servers: vec![],
+            ..Default::default()
+        });
+        let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
+        *sdk.inner.ws_tx.lock().unwrap() = Some(ws_tx);
+        sdk.inner.st.lock().unwrap().connected = true;
+
+        sdk.stop_viewing("camstopped").await;
+
+        let msg = json!({
+            "UUID": "pub-1",
+            "streamID": "camstopped",
+            "session": "sess-1"
+        });
+        let desc = SessionDescription {
+            kind: "offer".into(),
+            sdp: "v=0\r\n".into(),
+        };
+        sdk.inner
+            .handle_offer("pub-1", Some("sess-1".into()), &msg, desc, None)
+            .await;
+
+        assert!(
+            sdk.inner.conns.lock().unwrap().is_empty(),
+            "stale offer for stopped stream must not create a viewer connection"
+        );
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "stale offer for stopped stream must not send any SDP answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave_ei_request_file_drop_and_bye_abort_peer_transfers_and_requests() {
+        let sdk = VdoNinja::new(Options {
+            no_password: true,
+            turn: TurnMode::Disabled,
+            stun_servers: vec![],
+            ..Default::default()
+        });
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        *sdk.inner.ws_tx.lock().unwrap() = Some(ws_tx);
+        sdk.inner.st.lock().unwrap().connected = true;
+
+        // 1. Peer bye aborts in-flight inbound file transfers (freeing chunks) and pending RPCs for peer-a,
+        //    leaving peer-b untouched.
+        let (tx_a, rx_a) = oneshot::channel();
+        let (tx_b, mut rx_b) = oneshot::channel();
+        let transfer_a = Arc::new(InboundTransfer {
+            id: "fA".into(),
+            stream: false,
+            state: Mutex::new(InboundState {
+                started: true,
+                received: 4096,
+                chunks: vec![Bytes::from_static(b"chunk-a")],
+                done: Some(tx_a),
+            }),
+        });
+        let transfer_b = Arc::new(InboundTransfer {
+            id: "fB".into(),
+            stream: false,
+            state: Mutex::new(InboundState {
+                started: false,
+                received: 0,
+                chunks: vec![],
+                done: Some(tx_b),
+            }),
+        });
+        let (req_tx_a, req_rx_a) = oneshot::channel();
+        let (req_tx_b, mut req_rx_b) = oneshot::channel();
+        {
+            let mut st = sdk.inner.st.lock().unwrap();
+            st.inbound.insert("peer-a:fA".into(), transfer_a.clone());
+            st.inbound.insert("peer-b:fB".into(), transfer_b.clone());
+            st.pending_requests
+                .insert("req-a".into(), ("peer-a".into(), req_tx_a));
+            st.pending_requests
+                .insert("req-b".into(), ("peer-b".into(), req_tx_b));
+        }
+
+        sdk.inner
+            .handle_bye("peer-a", "bye", json!({"bye": true, "UUID": "peer-a"}))
+            .await;
+
+        let res_a = tokio::time::timeout(Duration::from_secs(1), rx_a)
+            .await
+            .expect("bye must abort peer-a inbound transfer immediately")
+            .unwrap();
+        assert!(matches!(res_a, Err(Error::Cancelled)), "got {res_a:?}");
+        assert!(
+            transfer_a.state.lock().unwrap().chunks.is_empty(),
+            "peer-a chunks must be cleared on bye"
+        );
+        let req_res_a = tokio::time::timeout(Duration::from_secs(1), req_rx_a)
+            .await
+            .expect("bye must abort peer-a pending RPC immediately")
+            .unwrap();
+        assert!(
+            matches!(req_res_a, Err(Error::Cancelled)),
+            "got {req_res_a:?}"
+        );
+
+        // peer-b remains untouched!
+        assert!(rx_b.try_recv().is_err());
+        assert!(req_rx_b.try_recv().is_err());
+        {
+            let st = sdk.inner.st.lock().unwrap();
+            assert!(!st.inbound.contains_key("peer-a:fA"));
+            assert!(st.inbound.contains_key("peer-b:fB"));
+            assert!(!st.pending_requests.contains_key("req-a"));
+            assert!(st.pending_requests.contains_key("req-b"));
+        }
+
+        // 2. Dropping a request_file_with_sender future cleans up st.inbound + chunks immediately.
+        let (sent_tx, sent_rx) = oneshot::channel();
+        let mut req_file = Box::pin(sdk.request_file_with_sender(
+            "peer-c",
+            "fC",
+            false,
+            Duration::from_secs(30),
+            move |_msg| async move {
+                let _ = sent_tx.send(());
+                true
+            },
+        ));
+        tokio::select! {
+            _ = &mut req_file => panic!("should wait for transfer"),
+            _ = sent_rx => {}
+        }
+        assert!(sdk.inner.st.lock().unwrap().inbound.contains_key("peer-c:fC"));
+        drop(req_file);
+        assert!(
+            !sdk.inner.st.lock().unwrap().inbound.contains_key("peer-c:fC"),
+            "dropping request_file future must remove inbound entry immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave_ei_handle_bye_does_not_schedule_retry_without_active_view_intent() {
+        let sdk = VdoNinja::new(Options {
+            no_password: true,
+            turn: TurnMode::Disabled,
+            stun_servers: vec![],
+            ..Default::default()
+        });
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        *sdk.inner.ws_tx.lock().unwrap() = Some(ws_tx);
+        sdk.inner.st.lock().unwrap().connected = true;
+
+        let conn = sdk
+            .inner
+            .create_connection("pub-no-intent", "viewer")
+            .await
+            .unwrap();
+        conn.cs.lock().unwrap().stream_id = Some("cam-no-intent".into());
+        // Deliberately NO view_intent for "cam-no-intent".
+        sdk.inner
+            .handle_bye(
+                "pub-no-intent",
+                "bye",
+                json!({"bye": true, "UUID": "pub-no-intent"}),
+            )
+            .await;
+
+        assert!(
+            !sdk.inner
+                .st
+                .lock()
+                .unwrap()
+                .view_retry
+                .contains_key("cam-no-intent"),
+            "bye without active view_intent must not schedule a viewer retry"
+        );
     }
 }
 
