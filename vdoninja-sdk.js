@@ -1117,6 +1117,7 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                     pending.reject(new Error('Disconnected before request completed'));
                 }
             }
+            this._abortTransfers({ reason: 'Disconnected before file transfer completed' });
 
             // disconnect() has always represented a full local teardown. Do not
             // restore room/publish/view intent after a later explicit connect().
@@ -2471,6 +2472,7 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
             Promise.all(byePromises).then(() => {
                 // Close and remove ONLY the captured viewer connections from this stop attempt
                 for (const { uuid, connection: viewerConnection } of capturedViewers) {
+                    this._stopPingMonitoring(viewerConnection);
                     this._clearConnectionRecoveryTimers(viewerConnection);
                     viewerConnection._finalized = true;
                     if (viewerConnection.pc) {
@@ -3769,6 +3771,68 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
         }
 
         /**
+         * Abort in-flight inbound/outbound file transfers on disconnect or peer teardown,
+         * rejecting unsettled requestFile() promises and releasing chunk buffers/timers.
+         * @private
+         */
+        _abortTransfers({ uuid = null, connection = null, reason = 'Connection closed' } = {}) {
+            const matchChannel = (ch) => {
+                if (!connection || !ch) return false;
+                if (connection.channels && typeof connection.channels.values === 'function') {
+                    for (const tracked of connection.channels.values()) {
+                        if (tracked === ch) return true;
+                    }
+                }
+                return false;
+            };
+
+            if (this._inboundTransfers && this._inboundTransfers.size) {
+                for (const [key, transfer] of [...this._inboundTransfers.entries()]) {
+                    const matches = (uuid === null && connection === null) ||
+                        (uuid !== null && transfer.uuid === uuid) ||
+                        (connection !== null && matchChannel(transfer.ownerChannel));
+                    if (!matches) continue;
+
+                    clearTimeout(transfer.startTimer);
+                    if (this._inboundTransfers.get(key) === transfer) {
+                        this._inboundTransfers.delete(key);
+                    }
+                    if (Array.isArray(transfer.chunks)) {
+                        transfer.chunks.length = 0;
+                    }
+                    const ch = transfer.ownerChannel;
+                    transfer.ownerChannel = null;
+                    if (!transfer.settled) {
+                        transfer.settled = true;
+                        if (typeof transfer.reject === 'function') {
+                            transfer.reject(new Error(reason));
+                        }
+                    }
+                    if (ch && ch.readyState !== 'closed' && ch.readyState !== 'closing') {
+                        try { ch.close(); } catch (e) { /* already closing */ }
+                    }
+                }
+            }
+
+            if (this._outboundTransfers && this._outboundTransfers.size) {
+                for (const [key, transfer] of [...this._outboundTransfers.entries()]) {
+                    const matches = (uuid === null && connection === null) ||
+                        (uuid !== null && transfer.uuid === uuid) ||
+                        (connection !== null && matchChannel(transfer.channel));
+                    if (!matches) continue;
+
+                    transfer.cancelled = true;
+                    if (this._outboundTransfers.get(key) === transfer) {
+                        this._outboundTransfers.delete(key);
+                    }
+                    if (transfer.channel && transfer.channel.readyState !== 'closed' && transfer.channel.readyState !== 'closing') {
+                        try { transfer.channel.close(); } catch (e) { /* already closing */ }
+                    }
+                }
+            }
+        }
+
+        /**
          * List the files this peer is currently offering.
          * @returns {Array<{id: string, name: string, size: number, restricted: string|false}>}
          */
@@ -4697,7 +4761,16 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 }
             };
 
+            channel.onclose = () => {
+                metadata = null;
+                chunks = [];
+                received = 0;
+            };
+
             channel.onerror = (error) => {
+                metadata = null;
+                chunks = [];
+                received = 0;
                 this._log(`Resource channel error from ${connection.uuid}:`, error);
             };
         }
@@ -6090,6 +6163,18 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 }
             }
 
+            if (!this.connections.has(connection.uuid)) {
+                this._abortTransfers({
+                    uuid: connection.uuid,
+                    reason: 'Peer connection failed before file transfer completed'
+                });
+            } else {
+                this._abortTransfers({
+                    connection,
+                    reason: 'Peer connection failed before file transfer completed'
+                });
+            }
+
             this._emit('connectionFailed', {
                 uuid: connection.uuid,
                 type: connection.type,
@@ -6106,6 +6191,7 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
         async _retryFailedViewerConnection(streamID) {
             const failedConnection = this._failedViewerConnections.get(streamID);
             if (!failedConnection) return;
+            const generation = this._reconnectGeneration;
 
             // Check if we should still retry
             const viewIntent = this._connectionIntent && this._connectionIntent.views ?
@@ -6128,6 +6214,19 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 this._log('Replacement connection created for stream:', streamID);
             } catch (error) {
                 this._log('Retry failed for stream:', streamID, error.message);
+
+                const stillWanted = !this._intentionalDisconnect &&
+                    generation === this._reconnectGeneration &&
+                    this._failedViewerConnections &&
+                    this._failedViewerConnections.get(streamID) === failedConnection &&
+                    !(this._stoppedViews && this._stoppedViews.has(streamID)) &&
+                    !!(this._connectionIntent && this._connectionIntent.views && this._connectionIntent.views.has(streamID));
+                if (!stillWanted) {
+                    if (this._failedViewerConnections && this._failedViewerConnections.get(streamID) === failedConnection) {
+                        this._failedViewerConnections.delete(streamID);
+                    }
+                    return;
+                }
                 
                 // Schedule another retry with exponential backoff
                 const nextDelay = Math.min(30000, 2000 * Math.pow(2, Math.min(failedConnection.retryCount - 1, 5)));
@@ -6136,6 +6235,9 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                     failedConnection.timer = null;
                     this._retryFailedViewerConnection(streamID);
                 }, nextDelay);
+                if (failedConnection.timer && typeof failedConnection.timer.unref === 'function') {
+                    failedConnection.timer.unref();
+                }
             }
         }
 
@@ -6257,6 +6359,7 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
          */
         async _handleOfferSDP(msg) {
             this._log('Handling offer from:', msg.UUID, 'session:', msg.session);
+            const generation = this._reconnectGeneration;
 
             if (msg.streamID !== undefined) {
                 await this._ensurePasswordHash();
@@ -6264,15 +6367,47 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
 
             // Normalize streamID to original (strip hash suffix if present), if provided
             const cleanStreamID = (msg.streamID !== undefined) ? this._stripHashFromStreamID(msg.streamID) : undefined;
+            const offerAttempt = (cleanStreamID !== undefined && this._viewAttempts)
+                ? this._viewAttempts.get(cleanStreamID) : null;
+
+            const isOfferStale = (conn = null) => !!(
+                this._intentionalDisconnect ||
+                generation !== this._reconnectGeneration ||
+                (cleanStreamID !== undefined && this._stoppedViews && this._stoppedViews.has(cleanStreamID)) ||
+                (offerAttempt && !this._isCurrentViewAttempt(cleanStreamID, offerAttempt)) ||
+                (conn && (conn._finalized || !this._isCurrentConnection(conn)))
+            );
+
+            const discardNewViewer = (conn) => {
+                if (!conn) return;
+                this._stopPingMonitoring(conn);
+                this._clearConnectionRecoveryTimers(conn);
+                conn._finalized = true;
+                try { conn.pc && conn.pc.close(); } catch (e) {}
+                const entry = this.connections.get(msg.UUID);
+                if (entry && entry.viewer === conn) {
+                    delete entry.viewer;
+                    if (!entry.viewer && !entry.publisher) {
+                        this.connections.delete(msg.UUID);
+                    }
+                }
+            };
+
+            if (isOfferStale()) {
+                this._log('Ignoring stale offer for stopped/disconnected stream:', cleanStreamID || msg.UUID);
+                return;
+            }
 
             // Reuse existing viewer connection when renegotiating; create only if needed
             const existingConnections = this.connections.get(msg.UUID);
             let connection = (existingConnections && existingConnections.viewer) ? existingConnections.viewer : null;
+            let createdNew = false;
 
             if (connection && connection.session && msg.session && connection.session !== msg.session) {
                 // Session mismatch: close and drop, then recreate
                 this._log('Found existing connection with different session:', connection.session, 'vs', msg.session);
                 this._log('Closing old connection due to session mismatch');
+                this._stopPingMonitoring(connection);
                 this._clearConnectionRecoveryTimers(connection);
                 connection._finalized = true;
                 try { connection.pc && connection.pc.close(); } catch (e) {}
@@ -6283,9 +6418,15 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
             if (!connection) {
                 // Create new connection
                 connection = await this._createConnection(msg.UUID, 'viewer');
+                createdNew = true;
                 // Only set streamID if supplied in this offer; otherwise leave as default/previous
                 if (cleanStreamID !== undefined) connection.streamID = cleanStreamID;
                 connection.session = msg.session;  // Store the publisher's session
+
+                if (isOfferStale(connection)) {
+                    discardNewViewer(connection);
+                    return;
+                }
 
                 // Attach view preferences if we initiated a view for this streamID
                 const pendingView = cleanStreamID !== undefined ? this._pendingViews.get(cleanStreamID) : null;
@@ -6318,10 +6459,22 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
             try {
                 // Set remote description
                 await connection.pc.setRemoteDescription(new RTCSessionDescription(msg.description));
+                if (isOfferStale(connection)) {
+                    if (createdNew) discardNewViewer(connection);
+                    return;
+                }
                 await this._drainPendingICE(msg.UUID, 'local', connection);
+                if (isOfferStale(connection)) {
+                    if (createdNew) discardNewViewer(connection);
+                    return;
+                }
 
                 // Create and send answer
                 const answer = await this._createAnswer(connection);
+                if (isOfferStale(connection)) {
+                    if (createdNew) discardNewViewer(connection);
+                    return;
+                }
 
                 const answerMsg = {
                     UUID: msg.UUID,  // Target UUID for routing
@@ -6342,6 +6495,11 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                     }
                 } else {
                     answerMsg.description = answer;
+                }
+
+                if (isOfferStale(connection)) {
+                    if (createdNew) discardNewViewer(connection);
+                    return;
                 }
 
                 // Try data channel first, fall back to WebSocket
@@ -6366,6 +6524,10 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 }
 
             } catch (error) {
+                if (isOfferStale(connection)) {
+                    if (createdNew) discardNewViewer(connection);
+                    return;
+                }
                 this._log('Error handling offer:', error);
                 this._emit('error', { 
                     error: 'Failed to handle offer', 
@@ -7277,10 +7439,15 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 let streamID = null;
                 let viewOptions = null;
                 
-                if (viewerConnection && viewerConnection.streamID && !this._intentionalDisconnect) {
+                const viewIntent = viewerConnection && viewerConnection.streamID &&
+                    this._connectionIntent && this._connectionIntent.views
+                    ? this._connectionIntent.views.get(viewerConnection.streamID) : null;
+                if (viewerConnection && viewerConnection.streamID && viewIntent &&
+                    !(this._stoppedViews && this._stoppedViews.has(viewerConnection.streamID)) &&
+                    !this._intentionalDisconnect) {
                     shouldRetryViewer = true;
                     streamID = viewerConnection.streamID;
-                    viewOptions = viewerConnection.viewOptions || { audio: true, video: true };
+                    viewOptions = viewIntent || viewerConnection.viewOptions || { audio: true, video: true };
                     this._log('Viewer connection will be retried after bye from publisher:', streamID);
                 }
                 
@@ -7300,26 +7467,37 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 this.connections.delete(msg.UUID);
                 
                 // If we had a viewer connection and it's not an intentional disconnect,
-                // store it for retry
+                // store it for retry with a tracked timer so stopViewing/disconnect can cancel it.
                 if (shouldRetryViewer) {
                     if (!this._failedViewerConnections) {
                         this._failedViewerConnections = new Map();
                     }
-                    
-                    this._failedViewerConnections.set(streamID, {
+                    const previous = this._failedViewerConnections.get(streamID);
+                    if (previous && previous.timer) clearTimeout(previous.timer);
+                    const failed = {
                         uuid: msg.UUID,
                         viewOptions: viewOptions,
                         retryCount: 0,
-                        lastRetry: Date.now()
-                    });
+                        lastRetry: Date.now(),
+                        timer: null
+                    };
+                    this._failedViewerConnections.set(streamID, failed);
                     
                     // Schedule a retry after 2 seconds
                     this._log('Scheduling viewer reconnection after bye message');
-                    setTimeout(() => {
+                    failed.timer = setTimeout(() => {
+                        failed.timer = null;
                         this._retryFailedViewerConnection(streamID);
                     }, 2000);
+                    if (failed.timer && typeof failed.timer.unref === 'function') {
+                        failed.timer.unref();
+                    }
                 }
             }
+            this._abortTransfers({
+                uuid: msg.UUID,
+                reason: 'Peer disconnected (bye) before file transfer completed'
+            });
 
             this._emit('bye', msg);
             // Also emit peerDisconnected for convenience
@@ -7357,6 +7535,10 @@ const VDON_RESOURCE_CHUNK_SIZE = 16384;
                 }
                 this.connections.delete(msg.UUID);
             }
+            this._abortTransfers({
+                uuid: msg.UUID,
+                reason: 'Peer disconnected (hangup) before file transfer completed'
+            });
 
             this._emit('hangup', msg);
             // Also emit peerDisconnected for convenience

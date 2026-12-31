@@ -757,4 +757,269 @@ for (const [bundleName, SDK] of TARGETS) {
         assert.equal(Object.keys(sdk._pendingRequests).length, 0);
         assert.equal(clock.timers.size, 0);
     });
+
+    // =========================================================================
+    // Wave EG: view/offer fencing, stopViewing ping cleanup, bye/retry timers,
+    //          and disconnect/peer-drop transfer buffer cleanup
+    // =========================================================================
+
+    test(`[${bundleName}] Wave EG: disconnect() and peer bye/hangup abort in-flight inbound/outbound file transfers and release buffers`, async (t) => {
+        const clock = fakeTimers(t);
+
+        // 1. disconnect() aborts both started (mid-stream with chunks) and unstarted inbound transfers + outbound transfers.
+        {
+            const { sdk } = makeConnectedSdk(SDK);
+            const ctrlCh = makeFakeChannel('sendChannel');
+            const conn = {
+                uuid: 'peerA',
+                type: 'viewer',
+                streamID: 'camA',
+                dataChannel: ctrlCh,
+                pc: { close() {} },
+                channels: new Map(),
+            };
+            sdk.connections.set('peerA', { viewer: conn });
+
+            const p1 = sdk.requestFile('peerA', 'fileStarted', { timeout: 30000 });
+            const p2 = sdk.requestFile('peerA', 'filePending', { timeout: 30000 });
+            const p1Check = assert.rejects(p1, /disconnect/i);
+            const p2Check = assert.rejects(p2, /disconnect/i);
+            const recvCh = makeFakeChannel('fileStarted');
+            sdk._setupFileReceiveChannel(conn, recvCh, 'fileStarted');
+            recvCh.deliver(JSON.stringify({ type: 'filetransfer', id: 'fileStarted', filename: 'big.bin', size: 65536 }));
+            recvCh.deliver(new Uint8Array(16384));
+
+            const transfer1 = sdk._inboundTransfers.get('peerA:fileStarted');
+            assert.equal(transfer1.started, true);
+            assert.equal(transfer1.chunks.length, 1);
+
+            const outCh = makeFakeChannel('out1');
+            sdk._outboundTransfers = new Map([['peerA:out1', { fileId: 'out1', uuid: 'peerA', cancelled: false, channel: outCh }]]);
+
+            const discP = sdk.disconnect();
+            clock.runAllTimers();
+            await discP;
+
+            await p1Check;
+            await p2Check;
+            assert.equal(sdk._inboundTransfers.size, 0, 'all inbound transfers removed on disconnect');
+            assert.equal(transfer1.chunks.length, 0, 'accumulated inbound chunk buffers freed on disconnect');
+            assert.equal(sdk._outboundTransfers.size, 0, 'all outbound transfers removed on disconnect');
+            assert.equal(outCh.closed, true, 'outbound transfer channel closed on disconnect');
+            assert.equal(clock.timers.size, 0, 'no leaked startTimer after disconnect');
+        }
+
+        // 2. Peer bye & hangup abort in-flight transfers for that peer only (leaving other peers untouched).
+        for (const signalType of ['bye', 'hangup']) {
+            const { sdk } = makeConnectedSdk(SDK);
+            const connA = { uuid: 'peerA', type: 'viewer', streamID: 'camA', dataChannel: makeFakeChannel('sendChannel'), pc: { close() {} }, channels: new Map() };
+            const connB = { uuid: 'peerB', type: 'viewer', streamID: 'camB', dataChannel: makeFakeChannel('sendChannel'), pc: { close() {} }, channels: new Map() };
+            sdk.connections.set('peerA', { viewer: connA });
+            sdk.connections.set('peerB', { viewer: connB });
+
+            const pA = sdk.requestFile('peerA', 'fA', { timeout: 30000 });
+            const pB = sdk.requestFile('peerB', 'fB', { timeout: 30000 });
+            const pACheck = assert.rejects(pA, /bye|hangup|disconnect|closed/i);
+            const pBCheck = assert.rejects(pB, /disconnect/i);
+            const recvA = makeFakeChannel('fA');
+            sdk._setupFileReceiveChannel(connA, recvA, 'fA');
+            recvA.deliver(JSON.stringify({ type: 'filetransfer', id: 'fA', filename: 'a.bin', size: 32768 }));
+            recvA.deliver(new Uint8Array(8192));
+            const tA = sdk._inboundTransfers.get('peerA:fA');
+
+            const outA = { fileId: 'oa', uuid: 'peerA', cancelled: false, channel: makeFakeChannel('oa') };
+            const outB = { fileId: 'ob', uuid: 'peerB', cancelled: false, channel: makeFakeChannel('ob') };
+            sdk._outboundTransfers = new Map([['peerA:oa', outA], ['peerB:ob', outB]]);
+
+            if (signalType === 'bye') sdk._handleBye({ UUID: 'peerA' });
+            else sdk._handleHangup({ UUID: 'peerA' });
+
+            await pACheck;
+            assert.equal(sdk._inboundTransfers.has('peerA:fA'), false, `${signalType}: peerA inbound transfer cleared`);
+            assert.equal(tA.chunks.length, 0, `${signalType}: peerA chunks freed`);
+            assert.equal(outA.cancelled, true, `${signalType}: peerA outbound transfer cancelled`);
+            assert.equal(sdk._outboundTransfers.has('peerA:oa'), false, `${signalType}: peerA outbound transfer deleted`);
+            assert.equal(sdk._inboundTransfers.has('peerB:fB'), true, `${signalType}: peerB transfer untouched`);
+            assert.equal(sdk._outboundTransfers.has('peerB:ob'), true, `${signalType}: peerB outbound untouched`);
+
+            // Clean up peerB
+            const dp = sdk.disconnect();
+            clock.runAllTimers();
+            await dp;
+            await pBCheck;
+        }
+    });
+
+    test(`[${bundleName}] Wave EG: stopViewing() clears viewer pingTimer and prevents leaked intervals`, async (t) => {
+        const clock = fakeTimers(t);
+        const { sdk } = makeConnectedSdk(SDK);
+
+        const pingId = setInterval(() => {}, 5000);
+        const viewerConn = {
+            uuid: 'pub1',
+            type: 'viewer',
+            streamID: 'camPing',
+            pc: { close() {} },
+            dataChannel: makeFakeChannel('sendChannel'),
+            pingTimer: pingId,
+        };
+        sdk.connections.set('pub1', { viewer: viewerConn });
+        assert.equal(clock.intervals.has(pingId), true);
+
+        sdk.stopViewing('camPing');
+        clock.runAllTimers();
+        await flush();
+
+        assert.equal(clock.intervals.has(pingId), false, 'stopViewing must stop pingTimer on closed viewer');
+        assert.equal(viewerConn.pingTimer, null);
+    });
+
+    test(`[${bundleName}] Wave EG: _handleBye() tracks retry timer and never resurrects a stopped or disconnected viewer`, async (t) => {
+        const clock = fakeTimers(t);
+        const { sdk, sent } = makeConnectedSdk(SDK);
+
+        // Case 1: active viewed stream receives bye -> timer is tracked on _failedViewerConnections and cancelled by stopViewing()
+        sdk._connectionIntent.views.set('camBye', { audio: true, video: true });
+        sdk.connections.set('pub1', {
+            viewer: { uuid: 'pub1', type: 'viewer', streamID: 'camBye', pc: { close() {} }, viewOptions: { audio: true, video: true } }
+        });
+
+        sdk._handleBye({ UUID: 'pub1' });
+        const failed = sdk._failedViewerConnections.get('camBye');
+        assert.ok(failed, 'failed record created for active viewed stream');
+        assert.ok(failed.timer, 'bye retry timer must be tracked on failed.timer');
+        assert.equal(clock.timers.size, 1);
+
+        // Calling stopViewing() must cancel the tracked bye retry timer cleanly!
+        sdk.stopViewing('camBye');
+        assert.equal(clock.timers.size, 0, 'stopViewing must cancel tracked bye retry timer');
+        assert.equal(sdk._failedViewerConnections.has('camBye'), false);
+
+        // Case 2: already-stopped stream receiving late bye must NOT schedule any retry timer at all.
+        sdk.connections.set('pub2', {
+            viewer: { uuid: 'pub2', type: 'viewer', streamID: 'camBye', pc: { close() {} }, viewOptions: { audio: true, video: true } }
+        });
+        sdk._handleBye({ UUID: 'pub2' });
+        assert.equal(clock.timers.size, 0, 'late bye for stopped stream must not schedule any retry timer');
+        assert.equal(sent.length, 0);
+    });
+
+    test(`[${bundleName}] Wave EG: _retryFailedViewerConnection() never schedules zombie retry timer when stopped or disconnected mid-retry`, async (t) => {
+        const clock = fakeTimers(t);
+
+        for (const action of ['stopViewing', 'disconnect']) {
+            const { sdk } = makeConnectedSdk(SDK);
+            const hashGate = deferred();
+            sdk._getEffectivePassword = () => 'pw';
+            sdk._hashStreamID = () => hashGate.promise;
+
+            sdk._connectionIntent.views.set('camRetry', { audio: true, video: true });
+            sdk._failedViewerConnections.set('camRetry', {
+                uuid: 'pub1',
+                viewOptions: { audio: true, video: true },
+                retryCount: 0,
+                lastRetry: Date.now(),
+                timer: null,
+            });
+
+            const retryP = sdk._retryFailedViewerConnection('camRetry');
+            await flush();
+
+            if (action === 'stopViewing') {
+                sdk.stopViewing('camRetry');
+            } else {
+                const dp = sdk.disconnect();
+                clock.runAllTimers();
+                await dp;
+            }
+            hashGate.resolve('hashed_camRetry');
+            await retryP;
+            await flush();
+
+            assert.equal(clock.timers.size, 0, `${action}: catch block must not schedule zombie retry timer`);
+            assert.equal(sdk._failedViewerConnections.has('camRetry'), false);
+        }
+    });
+
+    test(`[${bundleName}] Wave EG: _handleOfferSDP() fences stopViewing() and disconnect() across async awaits without creating zombie viewer or sending answer`, async (t) => {
+        const clock = fakeTimers(t);
+        const origDesc = global.RTCSessionDescription;
+        global.RTCSessionDescription = class { constructor(init) { Object.assign(this, init); } };
+        t.after(() => { global.RTCSessionDescription = origDesc; });
+
+        // Case 1: stopViewing() runs while _handleOfferSDP awaits _ensurePasswordHash -> zero PC created, zero answer sent.
+        {
+            const { sdk, sent } = makeConnectedSdk(SDK);
+            const hashGate = deferred();
+            let createCount = 0;
+            sdk._ensurePasswordHash = () => hashGate.promise;
+            sdk._createConnection = async () => { createCount++; return {}; };
+
+            const offerP = sdk._handleOfferSDP({
+                UUID: 'pub1',
+                streamID: 'camOffer',
+                session: 's1',
+                description: { type: 'offer', sdp: 'v=0' },
+            });
+            await flush();
+
+            sdk.stopViewing('camOffer');
+            hashGate.resolve();
+            await offerP;
+
+            assert.equal(createCount, 0, 'stale offer after stopViewing must not create a viewer connection');
+            assert.equal(sdk.connections.size, 0);
+            assert.equal(sent.length, 0, 'stale offer must not send an SDP answer');
+        }
+
+        // Case 2: stopViewing() or disconnect() runs while _handleOfferSDP awaits setRemoteDescription -> PC closed, zero answer sent.
+        for (const action of ['stopViewing', 'disconnect']) {
+            const { sdk, sent } = makeConnectedSdk(SDK);
+            const srdGate = deferred();
+            let pcClosed = false;
+            const fakeConn = {
+                uuid: 'pub2',
+                type: 'viewer',
+                streamID: 'camOffer2',
+                session: 's2',
+                pc: {
+                    setRemoteDescription: () => srdGate.promise,
+                    close() { pcClosed = true; },
+                },
+                dataChannel: null,
+            };
+            sdk._ensurePasswordHash = async () => {};
+            sdk._createConnection = async () => {
+                sdk.connections.set('pub2', { viewer: fakeConn });
+                return fakeConn;
+            };
+            sdk._drainPendingICE = async () => {};
+            sdk._createAnswer = async () => ({ type: 'answer', sdp: 'v=0' });
+
+            const offerP = sdk._handleOfferSDP({
+                UUID: 'pub2',
+                streamID: 'camOffer2',
+                session: 's2',
+                description: { type: 'offer', sdp: 'v=0' },
+            });
+            await flush();
+
+            if (action === 'stopViewing') {
+                sdk.stopViewing('camOffer2');
+            } else {
+                const dp = sdk.disconnect();
+                clock.runAllTimers();
+                await dp;
+            }
+            clock.runAllTimers();
+            await flush();
+
+            srdGate.resolve();
+            await offerP;
+
+            assert.equal(pcClosed, true, `${action}: viewer pc must be closed`);
+            assert.equal(sdk.connections.size, 0, `${action}: no zombie viewer left in connections`);
+            assert.equal(sent.length, 0, `${action}: stale _handleOfferSDP must not send answer after ${action}`);
+        }
+    });
 }
