@@ -891,6 +891,14 @@ static void conn_retire(vdon_sdk *s, conn_t *c) {
             break;
         }
     c->next = NULL;
+    if (!vdon__find_conn(s, c->uuid, NULL)) {
+        preq_t *r;
+        for (r = s->requests; r; r = r->next)
+            if (!r->done && r->target && strcmp(r->target, c->uuid) == 0) {
+                r->done = 1;
+                r->err = VDON_ERR_CANCELLED;
+            }
+    }
     cancel_jobs_for_conn(s, c, -1);
     vdon__schedule(s, JOB_CLOSE_CONN, vdon_now_ms(), c, NULL, 0);
     pthread_cond_broadcast(&s->cond);
@@ -1721,6 +1729,11 @@ static void handle_offer(vdon_sdk *s, const char *uuid, const char *session, cJS
     pthread_mutex_lock(&s->lock);
     if (raw_sid)
         clean = strip_hash(s, raw_sid);
+    if (s->intentional || s->stopping || (clean && *clean && strnode_has(s->stopped_views, clean))) {
+        pthread_mutex_unlock(&s->lock);
+        free(clean);
+        return;
+    }
     c = via && via->type == TYPE_VIEWER ? via : vdon__find_conn(s, uuid, TYPE_VIEWER);
     if (c && session && *session && strcmp(c->session, session) != 0) {
         vdon__logf(s, "Session mismatch for %s (%s vs %s): replacing viewer connection", uuid, c->session, session);
@@ -1744,6 +1757,12 @@ static void handle_offer(vdon_sdk *s, const char *uuid, const char *session, cJS
             return;
         }
         pthread_mutex_lock(&s->lock);
+        if (c->closed || s->intentional || s->stopping || (clean && *clean && strnode_has(s->stopped_views, clean))) {
+            conn_retire(s, c);
+            pthread_mutex_unlock(&s->lock);
+            free(clean);
+            return;
+        }
         if (session && *session)
             snprintf(c->session, sizeof(c->session), "%s", session);
         if (clean)
@@ -1934,6 +1953,12 @@ static void handle_offer_request(vdon_sdk *s, const char *uuid, const char *sess
         return;
     }
     pthread_mutex_lock(&s->lock);
+    if (!s->publishing || s->stopping || s->intentional || c->closed) {
+        conn_retire(s, c);
+        pthread_mutex_unlock(&s->lock);
+        free(sid);
+        return;
+    }
     c->stream_id = sid;
     if (session && *session && strlen(session) < sizeof(c->session))
         snprintf(c->session, sizeof(c->session), "%s", session);
@@ -1946,10 +1971,10 @@ static void handle_offer_request(vdon_sdk *s, const char *uuid, const char *sess
             return;
         }
         ch = vdon__chan_new(c, dc, CH_CONTROL, VDON_CONTROL_CHANNEL);
+        c->media_offer_outstanding = 1;
+        pthread_mutex_unlock(&s->lock);
         vdon__chan_install_callbacks(ch);
     }
-    c->media_offer_outstanding = 1;
-    pthread_mutex_unlock(&s->lock);
     if (rtcSetLocalDescription(c->pc, "offer") < 0) {
         EV(ev, VDON_EVENT_ERROR);
         ev.uuid = uuid;
@@ -2437,6 +2462,18 @@ int vdon_stop_viewing(vdon_sdk *s, const char *stream_id) {
         return VDON_ERR_INVALID;
     pthread_mutex_lock(&s->lock);
     strnode_add(&s->stopped_views, sid);
+    {
+        job_t **jp = &s->jobs;
+        while (*jp) {
+            job_t *j = *jp;
+            if (j->type == JOB_VIEW_RETRY && j->str && strcmp(j->str, sid) == 0) {
+                *jp = j->next;
+                job_free(j);
+            } else {
+                jp = &j->next;
+            }
+        }
+    }
     for (pp = &s->pending_views; *pp;) {
         if (strcmp((*pp)->sid, sid) == 0) {
             pview_t *d = *pp;
@@ -2465,6 +2502,8 @@ int vdon_stop_viewing(vdon_sdk *s, const char *stream_id) {
     pthread_mutex_lock(&s->lock);
     for (i = 0; i < n; i++)
         conn_retire(s, list[i]);
+    while (s->conns)
+        conn_retire(s, s->conns);
     pthread_mutex_unlock(&s->lock);
     {
         EV(ev, VDON_EVENT_VIEWING_STOPPED);
@@ -2609,6 +2648,14 @@ static int seed(vdon_sdk *s, const char *stream_id, const char *room, const vdon
             return rc;
     }
     pthread_mutex_lock(&s->lock);
+    if (!s->connected) {
+        pthread_mutex_unlock(&s->lock);
+        return VDON_ERR_NOT_CONNECTED;
+    }
+    if (s->publishing) {
+        pthread_mutex_unlock(&s->lock);
+        return VDON_ERR_ALREADY_PUBLISHING;
+    }
     free(s->stream_id);
     s->stream_id = vdon_strdup(sid);
     s->publishing = 1;
@@ -2622,10 +2669,6 @@ static int seed(vdon_sdk *s, const char *stream_id, const char *room, const vdon
         s->tracks[i].init.mid = s->tracks[i].mid;
     }
     hashed_stream_id(s, sid, hashed, sizeof(hashed));
-    if (!s->connected) {
-        pthread_mutex_unlock(&s->lock);
-        return VDON_ERR_NOT_CONNECTED;
-    }
     pthread_mutex_unlock(&s->lock);
     m = cJSON_CreateObject();
     cJSON_AddStringToObject(m, "request", "seed");
@@ -2671,6 +2714,8 @@ int vdon_stop_publishing(vdon_sdk *s) {
     pthread_mutex_lock(&s->lock);
     for (i = 0; i < n; i++)
         conn_retire(s, list[i]);
+    while (s->conns)
+        conn_retire(s, s->conns);
     pthread_mutex_unlock(&s->lock);
     {
         EV(ev, VDON_EVENT_PUBLISHING_STOPPED);
@@ -3222,6 +3267,8 @@ void vdon_disconnect(vdon_sdk *s) {
     pthread_mutex_lock(&s->lock);
     for (i = 0; i < n; i++)
         conn_retire(s, list[i]);
+    while (s->conns)
+        conn_retire(s, s->conns);
     /* Run the close jobs synchronously so the caller sees a quiet SDK on return. */
     for (pp = &s->jobs; *pp;) {
         job_t *j = *pp;
@@ -3302,6 +3349,11 @@ void vdon_destroy(vdon_sdk *s) {
         }
         job_free(j);
     }
+    while ((c = s->conns)) {
+        s->conns = c->next;
+        conn_close_rtc(s, c);
+        conn_free(c);
+    }
     while ((c = s->graveyard)) {
         s->graveyard = c->next;
         conn_free(c);
@@ -3345,7 +3397,7 @@ int vdon_auto_connect(vdon_sdk *s, const char *room, const char *stream_id, int 
     char sid[80];
     int rc;
     stream_t *st;
-    cJSON *known = cJSON_CreateArray(), *it;
+    cJSON *known, *it;
     if (!s || !room)
         return VDON_ERR_INVALID;
     if (vdon_sanitize_stream_id(stream_id, sid, sizeof(sid)) != VDON_OK)
@@ -3360,11 +3412,20 @@ int vdon_auto_connect(vdon_sdk *s, const char *room, const char *stream_id, int 
     s->auto_full = full_mode;
     pthread_mutex_unlock(&s->lock);
     rc = vdon_join_room(s, room, NULL, 0, timeout_ms);
-    if (rc != VDON_OK)
+    if (rc != VDON_OK) {
+        pthread_mutex_lock(&s->lock);
+        s->auto_on = 0;
+        pthread_mutex_unlock(&s->lock);
         return rc;
+    }
     rc = vdon_announce(s, sid, NULL, out_stream_id, out_size);
-    if (rc != VDON_OK)
+    if (rc != VDON_OK) {
+        pthread_mutex_lock(&s->lock);
+        s->auto_on = 0;
+        pthread_mutex_unlock(&s->lock);
         return rc;
+    }
+    known = cJSON_CreateArray();
     pthread_mutex_lock(&s->lock);
     for (st = s->streams; st; st = st->next)
         cJSON_AddItemToArray(known, cJSON_CreateString(st->sid));

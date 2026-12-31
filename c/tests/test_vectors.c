@@ -92,7 +92,7 @@ int main(int argc, char **argv) {
 
     cJSON_ArrayForEach(it, cJSON_GetObjectItemCaseSensitive(root, "encryption")) {
         uint8_t key[32], *iv = NULL, *ct = NULL;
-        size_t ivlen, ctlen, encoded_len;
+        size_t ivlen, encoded_len;
         uint8_t *encoded = NULL;
         char keyhex[65];
         int n;

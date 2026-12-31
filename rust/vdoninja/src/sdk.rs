@@ -2240,7 +2240,11 @@ impl Inner {
             Ok(c) => c,
             Err(e) => {
                 let st = self.st.lock().unwrap();
-                if st.publishing && !st.intentional && st.generation == generation && st.publish_gen == publish_gen {
+                if st.publishing
+                    && !st.intentional
+                    && st.generation == generation
+                    && st.publish_gen == publish_gen
+                {
                     drop(st);
                     self.emit(Event::Error {
                         message: e.to_string(),
@@ -5187,15 +5191,17 @@ mod protocol_tests {
             .await
             .expect("stop_viewing must wake in-flight view() immediately")
             .unwrap();
-        assert!(matches!(res, Err(Error::Cancelled)), "expected Err(Error::Cancelled)");
         assert!(
-            !sdk.inner
-                .st
-                .lock()
-                .unwrap()
-                .view_waiters
-                .contains_key("camstop")
+            matches!(res, Err(Error::Cancelled)),
+            "expected Err(Error::Cancelled)"
         );
+        assert!(!sdk
+            .inner
+            .st
+            .lock()
+            .unwrap()
+            .view_waiters
+            .contains_key("camstop"));
     }
 
     #[tokio::test]
@@ -5221,7 +5227,10 @@ mod protocol_tests {
             .await
             .expect("leave_room must cancel in-flight join_room immediately")
             .unwrap();
-        assert!(matches!(res, Err(Error::Cancelled)), "expected Err(Error::Cancelled)");
+        assert!(
+            matches!(res, Err(Error::Cancelled)),
+            "expected Err(Error::Cancelled)"
+        );
         let st = sdk.inner.st.lock().unwrap();
         assert!(!st.room_joined);
         assert!(st.room.is_empty());
@@ -5362,10 +5371,21 @@ mod protocol_tests {
             _ = &mut req_file => panic!("should wait for transfer"),
             _ = sent_rx => {}
         }
-        assert!(sdk.inner.st.lock().unwrap().inbound.contains_key("peer-c:fC"));
+        assert!(sdk
+            .inner
+            .st
+            .lock()
+            .unwrap()
+            .inbound
+            .contains_key("peer-c:fC"));
         drop(req_file);
         assert!(
-            !sdk.inner.st.lock().unwrap().inbound.contains_key("peer-c:fC"),
+            !sdk.inner
+                .st
+                .lock()
+                .unwrap()
+                .inbound
+                .contains_key("peer-c:fC"),
             "dropping request_file future must remove inbound entry immediately"
         );
     }

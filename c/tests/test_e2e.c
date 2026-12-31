@@ -185,6 +185,19 @@ static char *echo_handler(vdon_sdk *sdk, const char *request_json, const char *f
     return out;
 }
 
+typedef struct pending_req_ctx {
+    vdon_sdk *sdk;
+    const char *peer;
+    int rc;
+    char *resp;
+} pending_req_ctx;
+
+static void *pending_req_thread(void *arg) {
+    pending_req_ctx *ctx = (pending_req_ctx *)arg;
+    ctx->rc = vdon_request(ctx->sdk, "missing", "{}", ctx->peer, 10000, &ctx->resp);
+    return NULL;
+}
+
 static vdon_sdk *make_sdk(const char *url, recorder *rec, int no_password, const char *label) {
     vdon_options o;
     static const char *stun[1];
@@ -329,8 +342,28 @@ static void test_data(const char *url) {
         CHECK(vdon_peer_connection(a, peer_b, "publisher") >= 0, "peer connection id");
     }
 
-    /* stop viewing: publisher learns via bye */
-    CHECK(vdon_stop_viewing(b, "alpha_stream") == VDON_OK, "stop viewing");
+    /* stop viewing: publisher learns via bye; pending request to that peer fails fast with NULL output */
+    {
+        pending_req_ctx pctx = {b, peer_a, 0, (char *)0x1};
+        pthread_t req_th;
+        int64_t t0;
+        CHECK(pthread_create(&req_th, NULL, pending_req_thread, &pctx) == 0, "spawn pending request");
+        for (i = 0; i < 100; i++) {
+            int registered;
+            pthread_mutex_lock(&b->lock);
+            registered = b->requests != NULL;
+            pthread_mutex_unlock(&b->lock);
+            if (registered)
+                break;
+            sleep_ms(5);
+        }
+        t0 = vdon_now_ms();
+        CHECK(vdon_stop_viewing(b, "alpha_stream") == VDON_OK, "stop viewing");
+        pthread_join(req_th, NULL);
+        CHECK(pctx.rc == VDON_ERR_CANCELLED, "pending request cancelled on peer retire, rc=%d", pctx.rc);
+        CHECK(pctx.resp == NULL, "cancelled request must not allocate out_json");
+        CHECK(vdon_now_ms() - t0 < 2000, "cancelled request must fail fast without waiting for timeout");
+    }
     CHECK(wait_event(&ra, VDON_EVENT_BYE, 5000) >= 0, "A got bye");
     CHECK(wait_event(&ra, VDON_EVENT_PEER_DISCONNECTED, 5000) >= 0, "A peer disconnected");
     CHECK(wait_event(&rb, VDON_EVENT_VIEWING_STOPPED, 1000) >= 0, "B viewing stopped");

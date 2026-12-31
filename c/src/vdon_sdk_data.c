@@ -314,15 +314,16 @@ int vdon_request(vdon_sdk *s, const char *request_type, const char *json, const 
         }
     pthread_mutex_unlock(&s->lock);
     if (rc == VDON_OK) {
-        if (r->err == VDON_ERR_CANCELLED)
+        if (r->err == VDON_ERR_CANCELLED) {
             rc = VDON_ERR_CANCELLED;
-        else if (r->err)
-            rc = VDON_ERR_REMOTE;
-        if (out_json)
-            *out_json = r->result ? r->result : vdon_strdup("null");
-        else
-            free(r->result);
-        r->result = NULL;
+        } else {
+            if (r->err)
+                rc = VDON_ERR_REMOTE;
+            if (out_json) {
+                *out_json = r->result ? r->result : vdon_strdup("null");
+                r->result = NULL;
+            }
+        }
     }
     free(r->result);
     free(r->id);
@@ -710,10 +711,13 @@ void vdon__handle_file_request(vdon_sdk *s, conn_t *c, const char *id) {
     h->refs++;
     dc = rtcCreateDataChannel(c->pc, id);
     if (dc < 0) {
+        char *hname = vdon_strdup(h->name);
+        int64_t hsize = (int64_t)h->size;
         vdon__hosted_unref(s, h);
         pthread_mutex_unlock(&s->lock);
-        emit_file(s, VDON_EVENT_FILE_TRANSFER_ERROR, c, id, h->name, (int64_t)h->size, 0, "outbound",
+        emit_file(s, VDON_EVENT_FILE_TRANSFER_ERROR, c, id, hname ? hname : "", hsize, 0, "outbound",
                   "failed to open channel", NULL, 0);
+        free(hname);
         return;
     }
     ch = vdon__chan_new(c, dc, CH_FILE_OUT, id);
@@ -862,15 +866,26 @@ static void file_in_message(chan_t *ch, const char *msg, int size) {
     pthread_mutex_lock(&s->lock);
     if (ch->inbound && !ch->inbound->done) {
         inbound_t *in = ch->inbound;
-        if (in->len + (size_t)size > in->cap) {
-            size_t ncap = in->cap ? in->cap * 2 : 65536;
-            while (ncap < in->len + (size_t)size)
-                ncap *= 2;
-            in->buf = (uint8_t *)realloc(in->buf, ncap);
-            in->cap = ncap;
+        if (size > 0) {
+            if (in->len + (size_t)size > in->cap) {
+                size_t ncap = in->cap ? in->cap * 2 : 65536;
+                uint8_t *nbuf;
+                while (ncap < in->len + (size_t)size)
+                    ncap *= 2;
+                nbuf = (uint8_t *)realloc(in->buf, ncap);
+                if (!nbuf) {
+                    in->done = 1;
+                    in->err = VDON_ERR_FAILURE;
+                    pthread_cond_broadcast(&s->cond);
+                    pthread_mutex_unlock(&s->lock);
+                    return;
+                }
+                in->buf = nbuf;
+                in->cap = ncap;
+            }
+            memcpy(in->buf + in->len, msg, (size_t)size);
+            in->len += (size_t)size;
         }
-        memcpy(in->buf + in->len, msg, (size_t)size);
-        in->len += (size_t)size;
         in->received = ch->received;
     }
     {
@@ -891,6 +906,8 @@ static void resource_message(chan_t *ch, const char *msg, int size) {
             cJSON_Delete(ch->res_meta);
             ch->res_meta = meta;
             ch->res_size = (int64_t)cJSON_GetNumberValue(jget(meta, "size"));
+            free(ch->res_buf);
+            ch->res_buf = NULL;
             ch->res_len = 0;
         } else
             cJSON_Delete(meta);
@@ -898,9 +915,20 @@ static void resource_message(chan_t *ch, const char *msg, int size) {
     }
     if (!ch->res_meta)
         return;
-    ch->res_buf = (uint8_t *)realloc(ch->res_buf, ch->res_len + (size_t)size);
-    memcpy(ch->res_buf + ch->res_len, msg, (size_t)size);
-    ch->res_len += (size_t)size;
+    if (size > 0) {
+        uint8_t *nbuf = (uint8_t *)realloc(ch->res_buf, ch->res_len + (size_t)size);
+        if (!nbuf) {
+            cJSON_Delete(ch->res_meta);
+            ch->res_meta = NULL;
+            free(ch->res_buf);
+            ch->res_buf = NULL;
+            ch->res_len = 0;
+            return;
+        }
+        ch->res_buf = nbuf;
+        memcpy(ch->res_buf + ch->res_len, msg, (size_t)size);
+        ch->res_len += (size_t)size;
+    }
     if ((int64_t)ch->res_len >= ch->res_size) {
         char *text = cJSON_PrintUnformatted(ch->res_meta);
         char *sid = conn_sid(s, ch->conn);
