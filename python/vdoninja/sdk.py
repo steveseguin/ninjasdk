@@ -310,6 +310,7 @@ class VDONinja:
         self._room_waiters: List[asyncio.Future] = []
         self._intent_room: Optional[Dict[str, Any]] = None
         self.publishing = False
+        self._publish_gen = 0
         self._data_only = False
         self.stream_id: Optional[str] = None
         self._local_tracks: List[MediaStreamTrack] = []
@@ -558,11 +559,37 @@ class VDONinja:
         except Exception:  # noqa: BLE001
             pass
 
+    def _abort_peer_operations(self, uuid: Optional[str], reason: str) -> None:
+        """Fail unsettled inbound file transfers and pending RPC requests for one peer (or all when uuid is None)."""
+        for key, transfer in list(self._inbound.items()):
+            if uuid is not None and transfer.get("uuid") != uuid:
+                continue
+            if self._inbound.get(key) is transfer:
+                self._inbound.pop(key, None)
+            chunks = transfer.get("chunks")
+            if isinstance(chunks, list):
+                chunks.clear()
+            fut = transfer.get("future")
+            if fut is not None and not fut.done():
+                fut.set_exception(VDONinjaError(reason))
+        for req_id, pending in list(self._pending_requests.items()):
+            if uuid is not None and pending.get("target") != uuid:
+                continue
+            if self._pending_requests.get(req_id) is pending:
+                self._pending_requests.pop(req_id, None)
+            fut = pending.get("future")
+            if fut is not None and not fut.done():
+                fut.set_exception(VDONinjaError(reason))
+
     async def disconnect(self) -> None:
         """Send bye to peers, close everything and emit a single disconnected event."""
         self._intentional = True
         self._generation += 1
+        self._publish_gen += 1
         ws, self._ws = self._ws, None
+        ws_task, self._ws_task = self._ws_task, None
+        if ws_task:
+            ws_task.cancel()
         self._connected = False
         self.room_joined = False
         self.publishing = False
@@ -572,6 +599,7 @@ class VDONinja:
         self._view_retry_tasks = {}
         if self._reconnect_task:
             self._reconnect_task.cancel()
+            self._reconnect_task = None
         conns, self.connections = self.connections, {}
         self._pending_views = {}
         self._pending_ice = {}
@@ -585,11 +613,7 @@ class VDONinja:
         self._view_intent = {}
         self._stopped_views = set()
         self._reconnects = 0
-        for transfer in self._inbound.values():
-            fut = transfer["future"]
-            if not fut.done():
-                fut.set_exception(VDONinjaError("operation cancelled by disconnect"))
-        self._inbound = {}
+        self._abort_peer_operations(None, "operation cancelled by disconnect")
         for fut in self._room_waiters:
             if not fut.done():
                 fut.set_exception(VDONinjaError("operation cancelled by disconnect"))
@@ -599,11 +623,6 @@ class VDONinja:
                 if not fut.done():
                     fut.set_exception(VDONinjaError("operation cancelled by disconnect"))
         self._view_waiters = {}
-        for pending in self._pending_requests.values():
-            fut = pending["future"]
-            if not fut.done():
-                fut.set_exception(VDONinjaError("operation cancelled by disconnect"))
-        self._pending_requests = {}
         await self._close_with_bye([c for pair in conns.values() for c in (pair.publisher, pair.viewer) if c])
         if ws is not None:
             try:
@@ -677,10 +696,11 @@ class VDONinja:
         try:
             await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError:
+            raise VDONinjaError("room join timeout")
+        finally:
             if fut in self._room_waiters:
                 self._room_waiters.remove(fut)
-            raise VDONinjaError("room join timeout")
-        if generation != self._generation or self._intentional:
+        if generation != self._generation or self._intentional or self._intent_room is None:
             raise VDONinjaError("operation cancelled by disconnect")
         self.room = room
         self.room_joined = True
@@ -689,12 +709,18 @@ class VDONinja:
     async def leave_room(self) -> None:
         """Disconnect peers and signaling to leave; reconnect before joining again."""
         room = self.room
+        had_pending_join = bool(self._room_waiters) or self._intent_room is not None
         self.room = ""
         self.room_joined = False
         self._intent_room = None
-        if room:
+        waiters, self._room_waiters = self._room_waiters, []
+        for fut in waiters:
+            if not fut.done():
+                fut.set_exception(VDONinjaError("room join cancelled by leave_room"))
+        if room or had_pending_join:
             await self.disconnect()
-            self._emit(Event("roomLeft", data=room))
+            if room:
+                self._emit(Event("roomLeft", data=room))
 
     # ------------------------------------------------------------ publishing
 
@@ -713,12 +739,15 @@ class VDONinja:
             # One publish per signaling connection, like the JavaScript SDK.
             raise VDONinjaError("already publishing on this connection; disconnect and reconnect to publish a different stream")
         generation = self._generation
+        pub_gen = self._publish_gen
         self._set_publisher_info(label, meta, order, info)
         sid = sanitize_stream_id(stream_id) if stream_id else (self.stream_id or generate_stream_id())
         if not self.room_joined and room:
             await self.join_room(room, password)
         if generation != self._generation or self._intentional:
             raise VDONinjaError("operation cancelled by disconnect")
+        if pub_gen != self._publish_gen:
+            raise VDONinjaError("publish cancelled by stop_publishing")
         hashed = self.hashed_stream_id(sid)
         self.stream_id = sid
         self.publishing = True
@@ -733,6 +762,7 @@ class VDONinja:
         return sid
 
     async def stop_publishing(self) -> None:
+        self._publish_gen += 1
         if not self.publishing and self.stream_id is None:
             return
         sid = self.stream_id
@@ -798,13 +828,19 @@ class VDONinja:
         try:
             return await asyncio.wait_for(fut, opts.timeout)
         except asyncio.TimeoutError:
-            waiters = self._view_waiters.get(stream_id, [])
-            if fut in waiters:
-                waiters.remove(fut)
             if generation != self._generation or self._intentional:
                 raise VDONinjaError("operation cancelled by disconnect")
+            if stream_id in self._stopped_views:
+                raise VDONinjaError(f"viewing stopped for {stream_id}")
             self._schedule_view_retry(stream_id, opts, self.view_retry_interval)
             raise StreamNotYetAvailable(stream_id)
+        finally:
+            waiters = self._view_waiters.get(stream_id)
+            if waiters is not None:
+                if fut in waiters:
+                    waiters.remove(fut)
+                if not waiters:
+                    self._view_waiters.pop(stream_id, None)
 
     def _schedule_view_retry(self, stream_id: str, opts: _ViewOptions, delay: float) -> None:
         if self._intentional or stream_id in self._stopped_views:
@@ -832,6 +868,9 @@ class VDONinja:
         if task:
             task.cancel()
         self._pending_views.pop(stream_id, None)
+        for fut in self._view_waiters.pop(stream_id, []):
+            if not fut.done():
+                fut.set_exception(VDONinjaError(f"viewing stopped for {stream_id}"))
         closing = []
         for uuid, pair in list(self.connections.items()):
             if pair.viewer and pair.viewer.stream_id == stream_id:
@@ -976,14 +1015,34 @@ class VDONinja:
     async def _handle_offer_request(self, uuid: Optional[str], session: Optional[str]) -> None:
         if not uuid or not self.publishing:
             return
+        generation = self._generation
+        pub_gen = self._publish_gen
         conn = await self._create_connection(uuid, "publisher")
+        if not self.publishing or pub_gen != self._publish_gen or generation != self._generation or not self._is_current(conn):
+            pair = self.connections.get(uuid)
+            if pair and pair.publisher is conn:
+                pair.publisher = None
+                if pair.empty:
+                    self.connections.pop(uuid, None)
+            await conn.close()
+            return
         conn.stream_id = self.stream_id
         conn.session = session or generate_session()
         try:
             offer = await self._create_offer(conn)
         except Exception as exc:  # noqa: BLE001
+            if not self.publishing or pub_gen != self._publish_gen or generation != self._generation or not self._is_current(conn):
+                return
             log.debug("create offer for %s failed: %s", uuid, exc)
             self._emit(Event("error", error=exc, uuid=uuid, message="failed to create offer"))
+            return
+        if not self.publishing or pub_gen != self._publish_gen or generation != self._generation or not self._is_current(conn):
+            pair = self.connections.get(uuid)
+            if pair and pair.publisher is conn:
+                pair.publisher = None
+                if pair.empty:
+                    self.connections.pop(uuid, None)
+            await conn.close()
             return
         self._send_description(conn, offer, include_stream_id=True)
 
@@ -994,16 +1053,25 @@ class VDONinja:
         self._pending_ice.pop(f"remote:{uuid}", None)
         pair = self.connections.pop(uuid, None)
         retry = None
-        # Only bye (the peer went away) schedules a retry of the view; hangup is the
-        # peer ending the session on purpose, as in the JS SDK.
-        if kind == "bye" and pair and pair.viewer and pair.viewer.stream_id and not self._intentional and pair.viewer.stream_id not in self._stopped_views:
-            retry = (pair.viewer.stream_id, pair.viewer.view_options)
+        # Only bye (the peer went away) schedules a retry of an actively viewed stream;
+        # hangup is the peer ending the session on purpose, as in the JS SDK.
+        if (
+            kind == "bye"
+            and pair
+            and pair.viewer
+            and pair.viewer.stream_id
+            and pair.viewer.stream_id in self._view_intent
+            and not self._intentional
+            and pair.viewer.stream_id not in self._stopped_views
+        ):
+            retry = (pair.viewer.stream_id, self._view_intent[pair.viewer.stream_id])
             if pair.viewer.stream_id in self.streams:
                 self.streams[pair.viewer.stream_id]["state"] = "disconnected"
         if pair:
             for conn in (pair.publisher, pair.viewer):
                 if conn:
                     await conn.close()
+        self._abort_peer_operations(uuid, f"peer disconnected ({kind}) before operation completed")
         if retry:
             self._schedule_view_retry(retry[0], retry[1], 2.0)
         self._emit(Event(kind, uuid=uuid, raw=msg))
@@ -1136,23 +1204,54 @@ class VDONinja:
             await self._handle_answer(uuid, session, desc)
 
     async def _handle_offer(self, uuid: str, session: Optional[str], msg: Dict[str, Any], desc: RTCSessionDescription, via: Optional[Connection]) -> None:
+        generation = self._generation
         has_stream = "streamID" in msg and isinstance(msg["streamID"], str)
         clean = self._strip_hash(msg["streamID"]) if has_stream else None
+
+        def _is_stale(c: Optional[Connection] = None) -> bool:
+            return bool(
+                self._intentional
+                or generation != self._generation
+                or (clean is not None and clean in self._stopped_views)
+                or (c is not None and not self._is_current(c))
+            )
+
+        async def _discard_new(c: Optional[Connection]) -> None:
+            if c is None:
+                return
+            p = self.connections.get(uuid)
+            if p and p.viewer is c:
+                p.viewer = None
+                if p.empty:
+                    self.connections.pop(uuid, None)
+            await c.close()
+
+        if _is_stale():
+            log.debug("ignoring stale offer for stopped/disconnected stream %r", clean or uuid)
+            return
+
         pair = self.connections.get(uuid)
         conn = via if (via and via.type == "viewer") else (pair.viewer if pair else None)
+        created_new = False
         if conn and conn.session and session and conn.session != session:
             log.debug("session mismatch for %s; replacing viewer connection", uuid)
             if pair:
                 pair.viewer = None
             await conn.close()
             conn = None
+            if _is_stale():
+                return
         if conn is None:
             opts = (self._pending_views.get(clean) or self._view_intent.get(clean)) if clean else None
             conn = await self._create_connection(uuid, "viewer")
+            created_new = True
             conn.session = session
             if has_stream:
                 conn.stream_id = clean
             conn.view_options = opts or _ViewOptions()
+            if _is_stale(conn):
+                await _discard_new(conn)
+                return
             if clean and clean in self.streams:
                 self.streams[clean]["uuid"] = uuid
         else:
@@ -1161,14 +1260,32 @@ class VDONinja:
                 conn.stream_id = clean
         try:
             await conn.pc.setRemoteDescription(desc)
+            if _is_stale(conn):
+                if created_new:
+                    await _discard_new(conn)
+                return
             await self._drain_pending_ice(conn, "local")
+            if _is_stale(conn):
+                if created_new:
+                    await _discard_new(conn)
+                return
             answer = await conn.pc.createAnswer()
+            if _is_stale(conn):
+                if created_new:
+                    await _discard_new(conn)
+                return
             await conn.pc.setLocalDescription(answer)
         except Exception as exc:  # noqa: BLE001
+            if _is_stale(conn):
+                if created_new:
+                    await _discard_new(conn)
+                return
             log.debug("handling offer failed: %s", exc)
             self._emit(Event("error", error=exc, uuid=uuid, message="failed to handle offer"))
             return
-        if not self._is_current(conn):
+        if _is_stale(conn):
+            if created_new:
+                await _discard_new(conn)
             return
         local = conn.pc.localDescription
         payload = {"type": local.type, "sdp": local.sdp}
@@ -1398,10 +1515,12 @@ class VDONinja:
             if pair.empty:
                 del self.connections[conn.uuid]
         await conn.close()
+        if conn.uuid not in self.connections:
+            self._abort_peer_operations(conn.uuid, f"peer connection failed ({reason}) before operation completed")
         self._emit(Event("peerDisconnected", uuid=conn.uuid, stream_id=sid, connection_type=conn.type))
         self._emit(Event("connectionFailed", uuid=conn.uuid, stream_id=sid, connection_type=conn.type, reason=reason))
-        if conn.type == "viewer" and sid and sid not in self._stopped_views:
-            self._schedule_view_retry(sid, opts, 2.0)
+        if conn.type == "viewer" and sid and sid in self._view_intent and not self._intentional and sid not in self._stopped_views:
+            self._schedule_view_retry(sid, self._view_intent[sid], 2.0)
 
     # ---------------------------------------------------------- data channels
 
@@ -1924,6 +2043,9 @@ class VDONinja:
             return await fut
         finally:
             timer.cancel()
+            if self._inbound.get(key) is transfer:
+                self._inbound.pop(key, None)
+            transfer["chunks"].clear()
 
     def _setup_file_receive_channel(self, conn: Connection, dc: RTCDataChannel, label: str) -> None:
         state: Dict[str, Any] = {"details": None, "transfer": None, "id": label, "name": "", "size": 0}
@@ -2021,6 +2143,11 @@ class VDONinja:
             dc.close()
             return
         state: Dict[str, Any] = {"meta": None, "buf": bytearray()}
+
+        @dc.on("close")
+        def _close() -> None:
+            state["meta"] = None
+            state["buf"].clear()
 
         @dc.on("message")
         def _message(data: Any) -> None:
